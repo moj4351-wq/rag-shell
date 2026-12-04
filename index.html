@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
+<meta name="description" content="Приватный офлайн-поиск по диалогам Google AI Studio">
+<title>AI Studio RAG</title>
+<link rel="manifest" href="./manifest.json">
+<link rel="icon" href="./icons/icon-192.png">
+<link rel="apple-touch-icon" href="./icons/icon-192.png">
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="dot"></span>
+    <div>AI Studio RAG<small id="brandSub">приватный поиск</small></div>
+  </div>
+  <span class="spacer"></span>
+  <span class="chip muted" id="statusChip">база не загружена</span>
+</header>
+
+<main>
+  <!-- Экран загрузки базы -->
+  <section id="viewSetup" class="setup" hidden>
+    <h1>Загрузить базу</h1>
+    <p class="hint">Файл <b>rag_bundle.enc</b> расшифровывается только на этом устройстве. Пароль никуда не отправляется и не сохраняется.</p>
+
+    <div class="drop" id="drop">
+      <strong>Перетащите rag_bundle.enc</strong>
+      или нажмите, чтобы выбрать файл
+      <input type="file" id="fileInput" accept=".enc,application/octet-stream">
+      <div id="fileName" class="status"></div>
+    </div>
+
+    <div class="field" style="margin-top:14px">
+      <label for="password">Пароль контейнера</label>
+      <input type="password" id="password" autocomplete="off" placeholder="Пароль, заданный при сборке">
+    </div>
+
+    <button class="primary" id="unlockBtn" style="width:100%">Расшифровать и открыть</button>
+    <div class="progress"><i id="progressBar"></i></div>
+    <div class="status" id="setupStatus"></div>
+
+    <p class="hint" style="margin-top:22px">База хранится в IndexedDB браузера. После первой загрузки пароль и файл не нужны — только кнопка «Обновить из файла» в настройках.</p>
+  </section>
+
+  <!-- Поиск -->
+  <section id="viewSearch" hidden>
+    <div class="searchbox">
+      <input id="q" type="search" placeholder="Найти в диалогах…" autocomplete="off" enterkeyhint="search">
+      <button class="clear" id="clearQ" aria-label="Очистить">×</button>
+    </div>
+
+    <div class="modes" id="modes">
+      <button data-mode="hybrid" class="active">Гибрид</button>
+      <button data-mode="lexical">Лексика</button>
+      <button data-mode="semantic">Семантика</button>
+    </div>
+
+    <div class="filters" id="filters"></div>
+
+    <div class="meta-line">
+      <span id="resultInfo">Введите запрос</span>
+      <span class="grow"></span>
+      <span id="searchTime"></span>
+    </div>
+
+    <div id="results"></div>
+
+    <div class="empty" id="emptyState">
+      <div class="big">⌕</div>
+      <div>Поиск по всем диалогам сразу.<br>Гибридный режим сочетает смысл и точные слова.</div>
+    </div>
+  </section>
+
+  <!-- Настройки -->
+  <section id="viewSettings" hidden>
+    <h2>Ссылки на AI Studio</h2>
+    <p class="hint">Порядок аккаунтов на телефоне может отличаться от компьютера. Если ссылка открывает не тот аккаунт — поправьте индекс <code>/u/N/</code> здесь, пересобирать базу не нужно.</p>
+    <div id="uOverrides"></div>
+
+    <div class="divider"></div>
+
+    <h2>Модель поиска</h2>
+    <p class="hint">Лексический режим работает всегда и мгновенно. Семантика и гибрид подгружают e5-small (~118 МБ) при первом запросе.</p>
+    <div class="field">
+      <label for="backend">Бэкенд</label>
+      <select id="backend">
+        <option value="wasm">WASM — стабильно (по умолчанию)</option>
+        <option value="webgpu">WebGPU — быстрее, если поддерживается</option>
+      </select>
+    </div>
+    <div class="kv"><span>Статус модели</span><b id="modelStatus">не загружена</b></div>
+    <button id="warmModel">Загрузить модель сейчас</button>
+    <button id="unloadModel">Выгрузить модель</button>
+
+    <div class="divider"></div>
+
+    <h2>Нейросеть по API</h2>
+    <p class="hint">Ключ хранится только в этом браузере. В запрос уходят лишь выбранные вами фрагменты и вопрос.</p>
+    <div class="field">
+      <label for="apiPreset">Провайдер</label>
+      <select id="apiPreset">
+        <option value="gemini">Google Gemini API</option>
+        <option value="openai">OpenAI-совместимый (OpenRouter, DeepSeek, Groq…)</option>
+      </select>
+    </div>
+    <div class="field" id="baseUrlField">
+      <label for="apiBase">Base URL</label>
+      <input id="apiBase" placeholder="https://openrouter.ai/api/v1">
+    </div>
+    <div class="field">
+      <label for="apiModel">Модель</label>
+      <input id="apiModel" placeholder="gemini-2.5-flash">
+    </div>
+    <div class="field">
+      <label for="apiKey">API-ключ</label>
+      <input id="apiKey" type="password" autocomplete="off" placeholder="sk-…">
+    </div>
+    <div class="row" style="display:flex;gap:10px">
+      <button class="primary" id="saveApi">Сохранить</button>
+      <button id="testApi">Проверить</button>
+      <button class="danger" id="forgetApi">Забыть ключ</button>
+    </div>
+
+    <div class="divider"></div>
+
+    <h2>База</h2>
+    <div id="dbStats"></div>
+    <div class="row" style="display:flex;gap:10px;margin-top:14px">
+      <button id="reloadBtn">Обновить из файла</button>
+      <button class="danger" id="clearBtn">Очистить данные</button>
+    </div>
+  </section>
+</main>
+
+<nav class="tabs" id="tabs">
+  <button data-view="search" class="active"><span class="ico">⌕</span>Поиск</button>
+  <button data-view="settings"><span class="ico">⚙</span>Настройки</button>
+</nav>
+
+<div class="ragbar" id="ragbar" hidden>
+  <span class="count" id="ragCount">Выбрано: 0</span>
+  <button id="pickTop">Топ-5</button>
+  <button class="primary" id="askBtn">Спросить</button>
+</div>
+
+<div class="modal-backdrop" id="modal" hidden>
+  <div class="modal" id="modalBody"></div>
+</div>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>
