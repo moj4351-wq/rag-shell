@@ -1,4 +1,4 @@
-const SHELL = 'airag-shell-v2';
+const SHELL = 'airag-shell-v3';
 const CDN = 'airag-cdn-v1';
 
 const ASSETS = [

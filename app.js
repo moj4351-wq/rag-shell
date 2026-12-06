@@ -11,6 +11,7 @@ const LS = {
   u: 'airag.u',
   backend: 'airag.backend',
   api: 'airag.api',
+  apiRemember: 'airag.api.remember',
 };
 
 const state = {
@@ -32,10 +33,24 @@ function loadJson(key, fallback) {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch (e) { return fallback; }
 }
 
+const API_DEFAULT = { preset: 'gemini', base: '', model: 'gemini-2.5-flash', key: '' };
+
+function loadApi() {
+  const remember = localStorage.getItem(LS.apiRemember) === '1';
+  // Ключ по умолчанию живёт только до закрытия вкладки. Если раньше он лежал
+  // в localStorage, переносим его в sessionStorage и убираем с диска.
+  if (!remember && localStorage.getItem(LS.api)) {
+    sessionStorage.setItem(LS.api, localStorage.getItem(LS.api));
+    localStorage.removeItem(LS.api);
+  }
+  const raw = sessionStorage.getItem(LS.api) || localStorage.getItem(LS.api);
+  try { return JSON.parse(raw) ?? { ...API_DEFAULT }; } catch (e) { return { ...API_DEFAULT }; }
+}
+
 const settings = {
   u: loadJson(LS.u, {}),
   backend: localStorage.getItem(LS.backend) || 'wasm',
-  api: loadJson(LS.api, { preset: 'gemini', base: '', model: 'gemini-2.5-flash', key: '' }),
+  api: loadApi(),
 };
 
 /* ---------- Обмен с worker ---------- */
@@ -469,11 +484,11 @@ function renderSources() {
 async function streamChat(cfg, context, question, onDelta, signal) {
   const userText = `Фрагменты архива:\n\n${context}\n\nВопрос: ${question}`;
   if (cfg.preset === 'gemini') {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(cfg.key)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.model)}:streamGenerateContent?alt=sse`;
     const res = await fetch(url, {
       method: 'POST',
       signal,
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.key },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt() }] },
         contents: [{ role: 'user', parts: [{ text: userText }] }],
@@ -553,7 +568,7 @@ function renderSettings() {
     const value = settings.u[acc] ?? info.u;
     return `
       <div class="acc-row">
-        <div class="name">${acc}<small>${escapeHtml(info.email || '')}</small></div>
+        <div class="name">${acc}<small>u=${info.u ?? '—'}</small></div>
         <input type="number" min="0" max="9" step="1" data-u="${acc}" value="${value}">
       </div>`;
   }).join('');
@@ -573,14 +588,26 @@ function renderSettings() {
   $('#apiBase').value = settings.api.base || '';
   $('#apiModel').value = settings.api.model || '';
   $('#apiKey').value = settings.api.key || '';
+  $('#apiRemember').checked = localStorage.getItem(LS.apiRemember) === '1';
   $('#baseUrlField').hidden = settings.api.preset === 'gemini';
   renderModelStatus();
+}
+
+function persistApi() {
+  const raw = JSON.stringify(settings.api);
+  if (localStorage.getItem(LS.apiRemember) === '1') {
+    localStorage.setItem(LS.api, raw);
+    sessionStorage.removeItem(LS.api);
+  } else {
+    sessionStorage.setItem(LS.api, raw);
+    localStorage.removeItem(LS.api);
+  }
 }
 
 function saveSettings() {
   localStorage.setItem(LS.u, JSON.stringify(settings.u));
   localStorage.setItem(LS.backend, settings.backend);
-  localStorage.setItem(LS.api, JSON.stringify(settings.api));
+  persistApi();
 }
 
 /* ---------- События ---------- */
@@ -690,9 +717,17 @@ function wireUi() {
 
   $('#testApi').addEventListener('click', testApi);
 
+  $('#apiRemember').addEventListener('change', (e) => {
+    localStorage.setItem(LS.apiRemember, e.target.checked ? '1' : '0');
+    persistApi();
+    toast(e.target.checked ? 'Ключ будет храниться на устройстве' : 'Ключ хранится только до закрытия');
+  });
+
   $('#forgetApi').addEventListener('click', () => {
     settings.api.key = '';
     $('#apiKey').value = '';
+    localStorage.removeItem(LS.api);
+    sessionStorage.removeItem(LS.api);
     saveSettings();
     toast('API-ключ удалён с устройства');
   });
@@ -781,10 +816,10 @@ async function testApi() {
   toast('Проверяю…');
   try {
     if (cfg.preset === 'gemini') {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.model)}:generateContent?key=${encodeURIComponent(cfg.key)}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.model)}:generateContent`;
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.key },
         body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'ping' }] }], generationConfig: { maxOutputTokens: 1 } }),
       });
       if (!res.ok) throw new Error(await httpError(res));

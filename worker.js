@@ -7,6 +7,9 @@ const DB_KEY = 'current';
 const K1 = 1.2;
 const B = 0.75;
 const TOKEN_RE = /[\p{L}\p{N}_]+/gu;
+const FORMAT_VERSION = 1;
+const CHUNK_VER = 2;
+const EXPECTED_DIMS = 384;
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
@@ -16,7 +19,10 @@ let scales = null;
 let docIdx = null;
 let flags = null;
 let bm = null;
-let texts = null;
+let texts = null;          // legacy: массив строк (старый формат IndexedDB)
+let textBuf = null;        // ленивое хранение: сырые UTF-8 байты
+let textStarts = null;
+let textLens = null;
 let docChunks = null;
 
 let pipe = null;
@@ -117,6 +123,15 @@ function parseInner(buf) {
   const metaLen = dv.getUint32(pos, true); pos += 4;
   const metaObj = JSON.parse(decoder.decode(new Uint8Array(buf, pos, metaLen)).trimEnd());
   pos += metaLen;
+  if (metaObj.version !== FORMAT_VERSION) {
+    throw new Error(`Несовместимая версия бандла: ${metaObj.version ?? '?'} (нужна ${FORMAT_VERSION}). Пересоберите rag_bundle.enc.`);
+  }
+  if (metaObj.dims !== EXPECTED_DIMS) {
+    throw new Error(`Несовместимая размерность векторов: ${metaObj.dims} (нужна ${EXPECTED_DIMS}).`);
+  }
+  if (metaObj.chunk_ver != null && metaObj.chunk_ver !== CHUNK_VER) {
+    throw new Error(`Бандл собран другим чанкером (v${metaObj.chunk_ver}, нужен v${CHUNK_VER}). Пересоберите rag_bundle.enc.`);
+  }
   const n = metaObj.stats.chunks;
   const dims = metaObj.dims;
   const vec = new Int8Array(buf, pos, n * dims); pos += n * dims;
@@ -126,12 +141,27 @@ function parseInner(buf) {
   const bmLen = dv.getUint32(pos, true); pos += 4;
   const bmBlob = buf.slice(pos, pos + bmLen); pos += bmLen;
   const count = dv.getUint32(pos, true); pos += 4;
-  const tx = new Array(count);
+  // Не декодируем десятки тысяч строк сразу: запоминаем смещения и длину,
+  // а текст достаём по требованию. Это заметно снижает RAM на телефоне.
+  const textStarts = new Uint32Array(count);
+  const textLens = new Uint32Array(count);
   for (let i = 0; i < count; i++) {
     const ln = dv.getUint32(pos, true); pos += 4;
-    tx[i] = decoder.decode(new Uint8Array(buf, pos, ln)); pos += ln;
+    textStarts[i] = pos;
+    textLens[i] = ln;
+    pos += ln;
   }
-  return { meta: metaObj, vecs: vec, scales: sc, docIdx: di, flags: fl, bm25: bmBlob, texts: tx };
+  return {
+    meta: metaObj, vecs: vec, scales: sc, docIdx: di, flags: fl, bm25: bmBlob,
+    textBuf: new Uint8Array(buf), textStarts, textLens,
+  };
+}
+
+function getText(i) {
+  if (texts) return texts[i] || '';
+  if (!textBuf) return '';
+  const start = textStarts[i];
+  return decoder.decode(textBuf.subarray(start, start + textLens[i]));
 }
 
 /* ---------- BM25 ---------- */
@@ -333,7 +363,7 @@ function vectorScores(qvec, allowed) {
 /* ---------- Выдача ---------- */
 
 function snippetFor(ci, query) {
-  const text = texts[ci] || '';
+  const text = getText(ci) || '';
   const lower = text.toLowerCase();
   const needle = query.toLowerCase().trim();
   let at = needle ? lower.indexOf(needle) : -1;
@@ -420,7 +450,7 @@ async function search({ id, query, mode, acc, backend }) {
     const candidates = topChunks(scores, 400);
     const qLower = q.toLowerCase();
     for (const item of candidates) {
-      if (texts[item.ci].toLowerCase().includes(qLower)) item.score += 0.9;
+      if (getText(item.ci).toLowerCase().includes(qLower)) item.score += 0.9;
     }
     candidates.sort((a, b) => b.score - a.score);
     return candidates;
@@ -461,7 +491,7 @@ async function search({ id, query, mode, acc, backend }) {
     best: d.best,
     count: d.count,
     snippet: snippetFor(d.best, q),
-    chunk: texts[d.best],
+    chunk: getText(d.best),
   }));
   timings.render = performance.now() - a;
   post({ type: 'results', id, items, ms: performance.now() - t0, mode, usedModel, timings });
@@ -501,6 +531,7 @@ self.onmessage = async (event) => {
       case 'clear': {
         await dbClear();
         meta = vecs = scales = docIdx = flags = bm = texts = docChunks = null;
+        textBuf = textStarts = textLens = null;
         post({ type: 'cleared', id: msg.id });
         break;
       }
@@ -512,7 +543,7 @@ self.onmessage = async (event) => {
       case 'doc': {
         const d = meta.docs[msg.doc];
         if (!d) throw new Error('Диалог не найден');
-        const parts = docChunks[msg.doc] || [];
+        const parts = (docChunks[msg.doc] || []).map(getText);
         post({ type: 'doc', id: msg.id, doc: msg.doc, text: joinChunks(parts) });
         break;
       }
@@ -554,9 +585,18 @@ function applyBundle(b) {
   scales = b.scales;
   docIdx = b.docIdx;
   flags = b.flags;
-  texts = b.texts;
+  if (b.texts) {
+    // Старый формат: готовый массив строк.
+    texts = b.texts;
+    textBuf = textStarts = textLens = null;
+  } else {
+    texts = null;
+    textBuf = b.textBuf;
+    textStarts = b.textStarts;
+    textLens = b.textLens;
+  }
   bm = parseBm25(b.bm25);
   postingsCache.clear();
   docChunks = meta.docs.map(() => []);
-  for (let i = 0; i < docIdx.length; i++) docChunks[docIdx[i]].push(texts[i]);
+  for (let i = 0; i < docIdx.length; i++) docChunks[docIdx[i]].push(i);
 }
