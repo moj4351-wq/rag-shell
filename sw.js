@@ -1,5 +1,5 @@
-const SHELL = 'airag-shell-v3';
-const CDN = 'airag-cdn-v1';
+const SHELL = 'airag-shell-v4';
+const CDN = 'airag-cdn-v2';
 
 const ASSETS = [
   './',
@@ -33,6 +33,13 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function isRuntimeCdn(url) {
+  return url.hostname === 'cdn.jsdelivr.net'
+    || url.hostname === 'huggingface.co'
+    || url.hostname.endsWith('.huggingface.co')
+    || url.hostname.endsWith('.hf.co');
+}
+
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   if (request.method !== 'GET') return;
@@ -45,7 +52,7 @@ self.addEventListener('fetch', (event) => {
         return fetch(request).then((response) => {
           if (response.ok) {
             const copy = response.clone();
-            caches.open(SHELL).then((cache) => cache.put(request, copy));
+            event.waitUntil(caches.open(SHELL).then((cache) => cache.put(request, copy)).catch(() => {}));
           }
           return response;
         }).catch(() => caches.match('./index.html'));
@@ -54,15 +61,17 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (url.hostname === 'cdn.jsdelivr.net') {
-    event.respondWith(
-      caches.open(CDN).then((cache) => cache.match(request).then((cached) => {
-        if (cached) return cached;
-        return fetch(request).then((response) => {
-          if (response.ok) cache.put(request, response.clone());
-          return response;
-        });
-      }))
-    );
+  if (isRuntimeCdn(url)) {
+    event.respondWith((async () => {
+      const cache = await caches.open(CDN);
+      const cached = await cache.match(request, { ignoreVary: true });
+      if (cached) return cached;
+      const response = await fetch(request);
+      if (response && response.ok && response.status === 200) {
+        const copy = response.clone();
+        event.waitUntil(cache.put(request, copy).catch(() => {}));
+      }
+      return response;
+    })());
   }
 });

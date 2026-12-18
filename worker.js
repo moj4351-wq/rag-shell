@@ -6,6 +6,8 @@ const DB_KEY = 'current';
 
 const K1 = 1.2;
 const B = 0.75;
+const RRF_POOL = 300;
+const TITLE_BOOST = 3.0;
 const TOKEN_RE = /[\p{L}\p{N}_]+/gu;
 const FORMAT_VERSION = 1;
 const CHUNK_VER = 2;
@@ -29,10 +31,37 @@ let pipe = null;
 let pipeBackend = null;
 let pipePromise = null;
 let webgpuBroken = false;
+let modelState = 'cold'; // cold | loading | ready | error
+let modelError = '';
+let modelBackend = null;
+let modelStage = '';
+let modelProgress = { loaded: 0, total: 0, pct: 0, file: '' };
 const postingsCache = new Map();
+let stemEnabled = false;
+let docTitleTokens = [];
 
 function post(msg, transfer) {
   self.postMessage(msg, transfer || []);
+}
+
+function emitModelState() {
+  post({
+    type: 'model-state',
+    state: modelState,
+    backend: modelBackend,
+    error: modelError,
+    stage: modelStage,
+    loaded: modelProgress.loaded,
+    total: modelProgress.total,
+    pct: modelProgress.pct,
+    file: modelProgress.file,
+  });
+}
+
+function isModelReady(backend) {
+  if (!pipe) return false;
+  if (pipeBackend === backend) return true;
+  return backend === 'webgpu' && webgpuBroken && pipeBackend === 'wasm';
 }
 
 /* ---------- IndexedDB ---------- */
@@ -224,8 +253,124 @@ function postingsFor(term) {
   return result;
 }
 
-function tokenize(text) {
-  return text.toLowerCase().replace(/ё/g, 'е').match(TOKEN_RE) || [];
+/* --- Snowball-Russian stemmer: зеркало rag_pack/bm25.py --- */
+const VOWELS = new Set('аеиоуыэюя');
+const CYRILLIC_RE = /^[а-яё]+$/;
+const sortSuffixes = (list) => list.slice().sort((a, b) => b[0].length - a[0].length);
+// Одиночные «в/ив/ыв» не срезаем: Snowball так делает, но это ломает
+// существительные («состав» → «сост», «мотив» → «мот»).
+const PERFECTIVE = sortSuffixes([
+  ['вшись', true], ['ившись', false], ['ывшись', false],
+  ['вши', true], ['ивши', false], ['ывши', false],
+]);
+const ADJECTIVE = sortSuffixes(
+  'ее ие ые ое ими ыми ей ий ый ой ем им ым ом его ого ему ому их ых ую юю ая яя ою ею'
+    .split(' ').map((s) => [s, false]),
+);
+const PARTICIPLE = sortSuffixes([
+  ...['ем', 'нн', 'вш', 'ющ', 'щ'].map((s) => [s, true]),
+  ...['ивш', 'ывш', 'ующ'].map((s) => [s, false]),
+]);
+const REFLEXIVE = sortSuffixes(['ся', 'сь'].map((s) => [s, false]));
+const VERB = sortSuffixes([
+  ...'ла на ете йте ли й л ем н ло но ет ют ны ть ешь нно'.split(' ').map((s) => [s, true]),
+  ...('ила ыла ена ейте уйте ите или ыли ей уй ил ыл им ым ен ' +
+      'ило ыло ено ят ует уют ит ыт ены ить ыть ишь ую ю').split(' ')
+    .map((s) => [s, false]),
+]);
+const NOUN = sortSuffixes(
+  ('а ев ов ие ье е иями ями ами еи ии и ией ей ой ий й иям ям ' +
+   'ием ем ам ом о у ах иях ях ы ь ию ью ю ия ья я').split(' ')
+    .map((s) => [s, false]),
+);
+
+function afterFirstVowel(word) {
+  for (let i = 0; i < word.length; i++) {
+    if (VOWELS.has(word[i])) return i + 1;
+  }
+  return word.length;
+}
+
+function regionAfterVowel(word, start) {
+  for (let i = Math.max(start, 1); i < word.length; i++) {
+    if (!VOWELS.has(word[i]) && VOWELS.has(word[i - 1])) return i + 1;
+  }
+  return word.length;
+}
+
+function stripSuffix(word, rv, suffixes) {
+  for (const [suffix, needsVowel] of suffixes) {
+    if (!word.endsWith(suffix)) continue;
+    const at = word.length - suffix.length;
+    if (at < rv) continue;
+    if (needsVowel && (at === 0 || (word[at - 1] !== 'а' && word[at - 1] !== 'я'))) continue;
+    return word.slice(0, at);
+  }
+  return null;
+}
+
+function stemRuWord(word) {
+  if (word.length < 3 || !CYRILLIC_RE.test(word)) return word;
+  const rv = afterFirstVowel(word);
+  if (rv >= word.length) return word;
+  const r1 = regionAfterVowel(word, 1);
+  const r2 = regionAfterVowel(word, r1);
+
+  let stem = stripSuffix(word, rv, PERFECTIVE);
+  if (stem === null) {
+    stem = stripSuffix(word, rv, ADJECTIVE);
+    if (stem !== null) {
+      const participle = stripSuffix(stem, rv, PARTICIPLE);
+      if (participle !== null) stem = stripSuffix(participle, rv, ADJECTIVE) || participle;
+      else stem = stripSuffix(stem, rv, REFLEXIVE) || stem;
+    } else {
+      stem = stripSuffix(word, rv, VERB);
+      if (stem === null) stem = stripSuffix(word, rv, NOUN) || word;
+    }
+  }
+  if (!stem) return word;
+  for (const suffix of ['ость', 'ости']) {
+    const at = stem.length - suffix.length;
+    if (at >= r2 && stem.endsWith(suffix)) { stem = stem.slice(0, at); break; }
+  }
+  if (stem.endsWith('нн')) {
+    stem = stem.slice(0, -1);
+  } else if (stem.endsWith('ейше') || stem.endsWith('ейш')) {
+    stem = stem.endsWith('ейше') ? stem.slice(0, -4) : stem.slice(0, -3);
+    if (stem.endsWith('ь')) stem = stem.slice(0, -1);
+  } else if (stem.endsWith('ь') && stem.length - 1 >= r2) {
+    stem = stem.slice(0, -1);
+  }
+  if (stem.endsWith('и') && stem.length >= 4) stem = stem.slice(0, -1);
+  // Беглая гласная и выпадение «й»: «улиток» → «улитк», «настроек» ↔ «настройка».
+  if (stem.length >= 4 && /[оеё]к$/.test(stem)
+      && /[а-я]/.test(stem[stem.length - 3]) && /[а-я]/.test(stem[stem.length - 4])) {
+    stem = stem.slice(0, -2) + 'к';
+  }
+  if (stem.endsWith('йк')) stem = stem.slice(0, -2) + 'к';
+  return stem;
+}
+/* --- конец стеммера --- */
+
+function tokenize(text, stem) {
+  const words = text.toLowerCase().replace(/ё/g, 'е').match(TOKEN_RE) || [];
+  const useStem = stem === undefined ? stemEnabled : stem;
+  return useStem ? words.map(stemRuWord) : words;
+}
+
+function applyTitleBoost(scores, query) {
+  if (!docTitleTokens.length) return;
+  const terms = new Set(tokenize(query));
+  if (!terms.size) return;
+  for (let di = 0; di < docTitleTokens.length; di++) {
+    const title = docTitleTokens[di];
+    if (!title || !title.size) continue;
+    let matched = 0;
+    for (const term of terms) if (title.has(term)) matched++;
+    if (!matched) continue;
+    const boost = TITLE_BOOST * matched / terms.size;
+    for (const ci of docChunks[di]) scores[ci] += boost;
+  }
 }
 
 function bm25Scores(tokens) {
@@ -285,38 +430,95 @@ function topChunks(scores, limit) {
 
 /* ---------- Векторы ---------- */
 
+function modelErrorText(e) {
+  const raw = String((e && e.message) || e || 'Неизвестная ошибка');
+  if (/fetch|network|failed to fetch|load failed|cors|offline|import|cdn|jsdelivr|dynamically imported/i.test(raw)) {
+    return 'ошибка сети/CDN загрузки модели';
+  }
+  return raw;
+}
+
+function makeProgressHandler() {
+  let lastPct = -1;
+  return (p) => {
+    if (!p || p.status !== 'progress' || !p.total) return;
+    const pct = Math.max(0, Math.min(100, Math.round((p.loaded / p.total) * 100)));
+    modelProgress = { loaded: p.loaded, total: p.total, pct, file: p.file || '' };
+    modelStage = `Загрузка весов ${pct}%`;
+    if (pct !== lastPct) {
+      lastPct = pct;
+      emitModelState();
+    }
+    post({ type: 'model-progress', loaded: p.loaded, total: p.total, pct, file: p.file || '' });
+  };
+}
+
 async function getPipe(backend) {
   if (backend === 'webgpu' && webgpuBroken) throw new Error('WebGPU недоступен');
-  if (pipe && pipeBackend === backend) return pipe;
+  if (pipe && pipeBackend === backend) {
+    modelState = 'ready';
+    modelBackend = backend;
+    return pipe;
+  }
   if (pipePromise && pipePromise.backend === backend) return pipePromise.promise;
   const task = (async () => {
+    modelState = 'loading';
+    modelError = '';
+    modelProgress = { loaded: 0, total: 0, pct: 0, file: '' };
+    modelStage = 'Инициализация модели…';
+    modelBackend = backend;
+    emitModelState();
     if (pipe) {
       try { await pipe.dispose(); } catch (e) { /* ignore */ }
       pipe = null;
     }
-    if (backend === 'webgpu') {
-      if (!navigator.gpu) throw new Error('WebGPU не поддерживается браузером');
-      const adapter = await navigator.gpu.requestAdapter();
-      if (!adapter) throw new Error('WebGPU-адаптер недоступен');
+    let mod;
+    try {
+      if (backend === 'webgpu') {
+        if (!navigator.gpu) throw new Error('WebGPU не поддерживается браузером');
+        const adapter = await navigator.gpu.requestAdapter();
+        if (!adapter) throw new Error('WebGPU-адаптер недоступен');
+      }
+      post({ type: 'model-stage', text: 'Загрузка Transformers.js…' });
+      modelStage = 'Загрузка Transformers.js…';
+      emitModelState();
+      mod = await import(TRANSFORMERS_CDN);
+    } catch (e) {
+      modelState = 'error';
+      modelError = modelErrorText(e);
+      modelStage = modelError;
+      emitModelState();
+      throw new Error(modelError + ': ' + ((e && e.message) || e));
     }
-    post({ type: 'model-stage', text: 'Загрузка Transformers.js…' });
-    const mod = await import(TRANSFORMERS_CDN);
     const { pipeline, env } = mod;
     env.allowLocalModels = false;
     env.useBrowserCache = true;
     try { env.backends.onnx.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 2); } catch (e) { /* ignore */ }
     const options = {
       dtype: backend === 'webgpu' ? 'fp32' : 'q8',
-      progress_callback: (p) => {
-        if (p && p.status === 'progress' && p.total) {
-          post({ type: 'model-progress', loaded: p.loaded, total: p.total, file: p.file });
-        }
-      },
+      progress_callback: makeProgressHandler(),
     };
     if (backend === 'webgpu') options.device = 'webgpu';
     post({ type: 'model-stage', text: `Инициализация e5-small (${backend.toUpperCase()})…` });
-    pipe = await pipeline('feature-extraction', 'Xenova/multilingual-e5-small', options);
+    modelStage = options.device ? 'Инициализация e5-small (WebGPU)…' : 'Загрузка весов e5-small (WASM q8)…';
+    emitModelState();
+    try {
+      pipe = await pipeline('feature-extraction', 'Xenova/multilingual-e5-small', options);
+    } catch (e) {
+      modelState = 'error';
+      modelError = modelErrorText(e);
+      modelStage = modelError;
+      modelBackend = backend;
+      emitModelState();
+      throw new Error(modelError + (modelError.endsWith(String((e && e.message) || '')) ? '' : ': ' + ((e && e.message) || e)));
+    }
     pipeBackend = backend;
+    modelState = 'ready';
+    modelBackend = backend;
+    modelError = '';
+    modelStage = `готова (${backend === 'webgpu' ? 'WebGPU' : 'WASM'})`;
+    modelProgress = { loaded: 1, total: 1, pct: 100, file: '' };
+    emitModelState();
     post({ type: 'model-ready', backend });
     return pipe;
   })();
@@ -330,10 +532,12 @@ async function getPipe(backend) {
 
 async function embedQuery(text, backend) {
   let p;
+  let current = backend;
+  if (current === 'webgpu' && webgpuBroken) current = 'wasm';
   try {
-    p = await getPipe(backend);
+    p = await getPipe(current);
   } catch (e) {
-    if (backend === 'webgpu') {
+    if (current === 'webgpu') {
       webgpuBroken = true;
       post({ type: 'model-stage', text: 'WebGPU недоступен, переключаюсь на WASM…' });
       post({ type: 'backend-fallback', backend: 'wasm', reason: e?.message || 'WebGPU недоступен' });
@@ -368,7 +572,7 @@ function snippetFor(ci, query) {
   const needle = query.toLowerCase().trim();
   let at = needle ? lower.indexOf(needle) : -1;
   if (at < 0) {
-    const tokens = tokenize(needle);
+    const tokens = tokenize(needle, false);
     for (const t of tokens) {
       at = lower.indexOf(t);
       if (at >= 0) break;
@@ -424,6 +628,29 @@ function joinChunks(parts) {
   return out;
 }
 
+function joinChunksWithRanges(parts) {
+  if (!parts.length) return { text: '', ranges: [] };
+  let out = parts[0].text;
+  const ranges = [{ ci: parts[0].ci, start: 0, end: out.length }];
+  for (let i = 1; i < parts.length; i++) {
+    const next = parts[i].text;
+    let overlap = 0;
+    const max = Math.min(400, out.length, next.length);
+    for (let k = max; k >= 24; k--) {
+      if (out.endsWith(next.slice(0, k))) { overlap = k; break; }
+    }
+    if (overlap) {
+      const start = out.length - overlap;
+      out += next.slice(overlap);
+      ranges.push({ ci: parts[i].ci, start, end: out.length });
+    } else {
+      out += '\n\n' + next;
+      ranges.push({ ci: parts[i].ci, start: out.length - next.length, end: out.length });
+    }
+  }
+  return { text: out, ranges };
+}
+
 /* ---------- Поиск ---------- */
 
 async function search({ id, query, mode, acc, backend }) {
@@ -439,14 +666,15 @@ async function search({ id, query, mode, acc, backend }) {
     meta.docs.forEach((d, i) => { if (d.acc === acc) allowed.add(i); });
   }
 
-  const limit = mode === 'hybrid' ? 120 : 400;
+  const limit = mode === 'hybrid' ? RRF_POOL : 400;
   let chunkHits = [];
   let usedModel = false;
+  let lexicalFallback = false;
   const timings = {};
 
   const lexicalList = () => {
-    const tokens = tokenize(q);
-    const scores = bm25Scores(tokens);
+    const scores = bm25Scores(tokenize(q));
+    applyTitleBoost(scores, q);
     const candidates = topChunks(scores, 400);
     const qLower = q.toLowerCase();
     for (const item of candidates) {
@@ -460,6 +688,11 @@ async function search({ id, query, mode, acc, backend }) {
     let a = performance.now();
     chunkHits = lexicalList();
     timings.lex = performance.now() - a;
+  } else if (mode === 'hybrid' && !isModelReady(backend)) {
+    let a = performance.now();
+    chunkHits = lexicalList();
+    timings.lex = performance.now() - a;
+    lexicalFallback = true;
   } else if (mode === 'semantic') {
     let a = performance.now();
     const qvec = await embedQuery(q, backend);
@@ -479,7 +712,7 @@ async function search({ id, query, mode, acc, backend }) {
     a = performance.now();
     const sem = topChunks(vectorScores(qvec, allowed), limit);
     timings.vec = performance.now() - a;
-    chunkHits = rrf([sem.slice(0, 100), lex.slice(0, 100)]);
+    chunkHits = rrf([sem.slice(0, RRF_POOL), lex.slice(0, RRF_POOL)]);
   }
 
   let a = performance.now();
@@ -494,7 +727,13 @@ async function search({ id, query, mode, acc, backend }) {
     chunk: getText(d.best),
   }));
   timings.render = performance.now() - a;
-  post({ type: 'results', id, items, ms: performance.now() - t0, mode, usedModel, timings });
+  post({
+    type: 'results', id, items, ms: performance.now() - t0, mode, usedModel,
+    semanticReady: isModelReady(backend),
+    lexicalFallback,
+    fallback: lexicalFallback ? 'lexical' : null,
+    timings,
+  });
 }
 
 /* ---------- Сообщения ---------- */
@@ -543,14 +782,25 @@ self.onmessage = async (event) => {
       case 'doc': {
         const d = meta.docs[msg.doc];
         if (!d) throw new Error('Диалог не найден');
-        const parts = (docChunks[msg.doc] || []).map(getText);
-        post({ type: 'doc', id: msg.id, doc: msg.doc, text: joinChunks(parts) });
+        const parts = (docChunks[msg.doc] || []).map((ci) => ({ ci, text: getText(ci) }));
+        const joined = joinChunksWithRanges(parts);
+        post({ type: 'doc', id: msg.id, doc: msg.doc, text: joined.text, ranges: joined.ranges, chunks: parts.length });
         break;
       }
       case 'warm': {
         if (msg.backend === 'webgpu') webgpuBroken = false;
-        await getPipe(msg.backend || 'wasm');
-        post({ type: 'warm-done', id: msg.id });
+        const backend = msg.backend || 'wasm';
+        if (isModelReady(backend)) {
+          modelState = 'ready';
+          modelBackend = pipeBackend;
+          modelError = '';
+          emitModelState();
+          post({ type: 'warm-done', id: msg.id });
+          break;
+        }
+        const p = await getPipe(backend);
+        post({ type: 'warm-done', id: msg.id, backend: pipeBackend });
+        if (!p) throw new Error('Модель не инициализирована');
         break;
       }
       case 'unload': {
@@ -560,15 +810,31 @@ self.onmessage = async (event) => {
         pipe = null;
         pipeBackend = null;
         pipePromise = null;
+        modelState = 'cold';
+        modelError = '';
+        modelBackend = null;
+        modelStage = '';
+        modelProgress = { loaded: 0, total: 0, pct: 0, file: '' };
+        emitModelState();
         post({ type: 'unloaded', id: msg.id });
         break;
       }
       case 'model-status': {
-        post({ type: 'model-status', id: msg.id, ready: !!pipe, backend: pipeBackend });
+        post({
+          type: 'model-status', id: msg.id, ready: !!pipe, backend: pipeBackend,
+          state: modelState, error: modelError, stage: modelStage,
+          loaded: modelProgress.loaded, total: modelProgress.total, pct: modelProgress.pct,
+        });
         break;
       }
       case 'reset-webgpu': {
         webgpuBroken = false;
+        modelState = 'cold';
+        modelError = '';
+        modelStage = '';
+        modelBackend = null;
+        modelProgress = { loaded: 0, total: 0, pct: 0, file: '' };
+        emitModelState();
         break;
       }
       default:
@@ -597,6 +863,8 @@ function applyBundle(b) {
   }
   bm = parseBm25(b.bm25);
   postingsCache.clear();
+  stemEnabled = String(meta.tokenizer || '').includes('snowball-ru');
+  docTitleTokens = meta.docs.map((d) => new Set(tokenize(String(d.title || ''))));
   docChunks = meta.docs.map(() => []);
   for (let i = 0; i < docIdx.length; i++) docChunks[docIdx[i]].push(i);
 }
