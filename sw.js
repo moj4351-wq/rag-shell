@@ -1,10 +1,12 @@
-const SHELL = 'airag-shell-v4';
+const SHELL = 'airag-shell-v6';
 const CDN = 'airag-cdn-v2';
 
 const ASSETS = [
   './',
   './index.html',
   './app.js',
+  './agent.js',
+  './agent_tools.json',
   './worker.js',
   './styles.css',
   './manifest.json',

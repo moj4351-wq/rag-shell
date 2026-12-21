@@ -1,0 +1,178 @@
+{
+  "version": 1,
+  "limits": {
+    "max_steps": 8,
+    "max_searches": 12,
+    "max_reads": 20,
+    "max_read_docs": 15,
+    "max_read_chars": 60000,
+    "max_list_rows": 100,
+    "search_limit": 8,
+    "search_max_limit": 12,
+    "read_max_chunks": 8,
+    "read_max_chars": 12000,
+    "search_in_default_limit": 6,
+    "search_in_max_limit": 8,
+    "list_default_limit": 20,
+    "list_max_limit": 50,
+    "list_account_only_limit": 25,
+    "grep_default_limit": 10,
+    "grep_max_limit": 20,
+    "grep_pattern": 200,
+    "budget_warn_remaining": 2
+  },
+  "tools": [
+    {
+      "name": "search_dialogs",
+      "description": "Найти диалоги по смыслу и/или словам. Возвращает компактные карточки: ref, заголовок, аккаунт, дату диалога ct (время последней реплики; при отсутствии — mt файла), число чанков, позиции совпавших чанков и короткий фрагмент. Используй ref для чтения.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Поисковый запрос на естественном языке"
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["hybrid", "lexical", "semantic"],
+            "description": "hybrid по умолчанию; lexical для точных слов; semantic для смысла"
+          },
+          "account": {
+            "type": "string",
+            "description": "Ограничить аккаунтом acc1..acc4"
+          },
+          "date_from": {
+            "type": "string",
+            "description": "Нижняя граница даты диалога ct (fallback mt), YYYY-MM-DD"
+          },
+          "date_to": {
+            "type": "string",
+            "description": "Верхняя граница даты диалога ct (fallback mt), YYYY-MM-DD"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 12
+          }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "read_dialog",
+      "description": "Прочитать диапазон чанков одного диалога по ref. Используй, чтобы увидеть постановку задачи в начале, соседние реплики вокруг хита или финальный вывод. Возвращает текст, дату ct (fallback mt), число чанков и фактические границы.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string",
+            "description": "Ref диалога из карточки, например S3"
+          },
+          "chunk_start": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "chunk_end": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": ["ref"]
+      }
+    },
+    {
+      "name": "search_in_dialog",
+      "description": "Найти релевантные позиции внутри одного длинного диалога по ref. Возвращает номера чанков и короткие фрагменты.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["hybrid", "lexical", "semantic"]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8
+          }
+        },
+        "required": ["ref", "query"]
+      }
+    },
+    {
+      "name": "list_dialogs",
+      "description": "Навигация по метаданным и хронологии. Обязателен хотя бы один фильтр: title_contains, date_from/date_to или account. Даты — ct диалога (время последней реплики), при отсутствии — mt файла. Возвращает ref-карточки.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title_contains": {
+            "type": "string",
+            "description": "Подстрока заголовка"
+          },
+          "date_from": {
+            "type": "string",
+            "description": "Нижняя граница ct (fallback mt), YYYY-MM-DD"
+          },
+          "date_to": {
+            "type": "string",
+            "description": "Верхняя граница ct (fallback mt), YYYY-MM-DD"
+          },
+          "account": {
+            "type": "string",
+            "description": "acc1..acc4"
+          },
+          "sort": {
+            "type": "string",
+            "enum": ["date_desc", "date_asc", "title", "chunks"]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "grep_exact",
+      "description": "Точный поиск по тексту чанков: ошибки, флаги команд, имена файлов, домены. По умолчанию регистронезависимый literal; regex — только простое подмножество без backreference и вложенных квантификаторов.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "description": "Строка или простой regex"
+          },
+          "account": {
+            "type": "string",
+            "description": "acc1..acc4"
+          },
+          "date_from": {
+            "type": "string",
+            "description": "Нижняя граница ct (fallback mt), YYYY-MM-DD"
+          },
+          "date_to": {
+            "type": "string",
+            "description": "Верхняя граница ct (fallback mt), YYYY-MM-DD"
+          },
+          "regex": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          }
+        },
+        "required": ["pattern"]
+      }
+    }
+  ]
+}

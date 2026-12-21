@@ -79,6 +79,8 @@ try {
         <input type="password" id="password" autocomplete="off" placeholder="Пароль, заданный при сборке">
       </div>
 
+      <div class="file-compare" id="fileCompare" hidden></div>
+
       <button class="primary big" id="unlockBtn" type="button">Расшифровать и открыть</button>
       <button class="ghost" id="setupBack" type="button" hidden style="width:100%;margin-top:8px">Вернуться к текущей базе</button>
       <div class="progress"><i id="progressBar"></i></div>
@@ -154,16 +156,47 @@ try {
     <button id="historyMore" class="ghost more-btn" type="button" hidden>Показать ещё</button>
   </section>
 
-  <!-- Агент (заглушка Этапа 2) -->
-  <section id="viewAgent" class="view" hidden>
-    <div class="placeholder-card">
-      <span class="placeholder-orb" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><circle cx="19" cy="18" r="2.2"/><path d="M19 14.5v1.3M19 20.2v1.3M15.5 18h1.3M21.2 18h1.3"/></svg>
-      </span>
-      <span class="pill">Скоро</span>
-      <h2>Агентский режим — Этап 3</h2>
-      <p class="hint">На следующем этапе здесь появится агент с инструментами поиска и чтения прямо на телефоне, лентой шагов и источниками. Пока пользуйтесь Поиском, Историей и офлайн-ридером.</p>
-      <button class="primary" id="agentToSearch" type="button">Вернуться к поиску</button>
+  <!-- Агент -->
+  <section id="viewAgent" class="view agent-view" hidden>
+    <div class="agent-shell">
+      <div class="agent-toolbar">
+        <div class="agent-mode" id="agentMode" role="group" aria-label="Режим агента">
+          <button type="button" class="active" data-agent-mode="auto" aria-pressed="true">Авто</button>
+          <button type="button" data-agent-mode="fast" aria-pressed="false">Быстрый</button>
+          <button type="button" data-agent-mode="hydrogen" aria-pressed="false">Hydrogen</button>
+        </div>
+        <button id="agentNewChat" class="agent-tool-btn" type="button" aria-label="Новый чат" title="Новый чат">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          <span>Новый чат</span>
+        </button>
+        <button id="agentSettingsBtn" class="agent-tool-btn agent-icon-only" type="button" aria-label="Настройки агента" title="Настройки агента">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3A1.7 1.7 0 0 0 10 3V2.8h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1z"/></svg>
+        </button>
+      </div>
+      <div class="agent-status-row">
+        <span class="agent-badge agent-model" id="agentModelBadge" title="Активная модель">Модель: —</span>
+        <span class="agent-badge agent-decision" id="agentDecisionBadge" title="Статус Decision 1">Decision 1: —</span>
+        <span class="agent-live-status" id="agentStatus" role="status" aria-live="polite"></span>
+      </div>
+      <div id="agentFeed" class="agent-feed" aria-live="polite">
+        <div class="agent-empty" id="agentEmpty">
+          <span class="agent-empty-orb" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><circle cx="19" cy="18" r="2.2"/><path d="M19 14.5v1.3M19 20.2v1.3M15.5 18h1.3M21.2 18h1.3"/></svg>
+          </span>
+          <div class="agent-empty-title">Агент по архиву диалогов</div>
+          <div class="agent-empty-sub">Найдёт нужные чаты, прочитает фрагменты и покажет источники. Настройте провайдера и ключ в кнопке настроек.</div>
+        </div>
+      </div>
+      <div class="agent-composer">
+        <div class="agent-input-row">
+          <textarea id="agentInput" rows="1" placeholder="Спросите архив…" autocomplete="off" enterkeyhint="send" aria-label="Вопрос агенту"></textarea>
+          <button id="agentSend" class="primary agent-send" type="button">Отправить</button>
+        </div>
+        <div class="agent-composer-foot">
+          <span class="agent-hint" id="agentHint">Enter — отправить · Shift+Enter — новая строка</span>
+          <button id="agentStop" class="agent-stop" type="button" disabled>Остановить</button>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -177,6 +210,39 @@ try {
       <div class="row wrap">
         <button id="reloadBtn" type="button">Обновить из файла</button>
         <button class="danger" id="clearBtn" type="button">Очистить данные</button>
+      </div>
+    </div>
+
+    <div class="card" id="syncCard">
+      <div class="card-head"><h3>Синхронизация и обновления</h3><span class="pill" id="syncPill">—</span></div>
+      <p class="hint">Укажите адрес раздачи с компьютера: манифест <code>/share/meta?token=…</code>, прямую ссылку на <code>.enc</code> или папку с <code>.meta.json</code>. Адрес хранится только в этом браузере.</p>
+      <div class="field">
+        <label for="syncUrl">Sync URL</label>
+        <input id="syncUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://192.168.x.x:8765/share/meta?token=…">
+      </div>
+      <label class="check-row">
+        <input type="checkbox" id="syncOnOpen">
+        <span>Проверять обновления при открытии</span>
+      </label>
+      <div class="row wrap">
+        <button id="checkUpdate" type="button">Проверить обновление</button>
+        <button class="ghost" id="syncSave" type="button">Сохранить адрес</button>
+      </div>
+      <div class="sync-status" id="syncStatus"></div>
+      <div class="sync-banner" id="updateBanner" hidden>
+        <div class="sync-banner-head">
+          <b>Доступна свежая база</b>
+          <span id="updateCompare"></span>
+        </div>
+        <div class="sync-update-row">
+          <input id="syncPassword" type="password" autocomplete="off" placeholder="Пароль бандла">
+          <button class="primary" id="applyUpdate" type="button">Обновить в 1 тап</button>
+        </div>
+        <div class="status error-text" id="updateError" hidden></div>
+      </div>
+      <div class="sync-fallback" id="syncFallback" hidden>
+        <div id="syncFallbackText"></div>
+        <a id="syncFallbackLink" class="btn-link" href="#" target="_blank" rel="noopener">Открыть ссылку для скачивания файла</a>
       </div>
     </div>
 
@@ -350,6 +416,84 @@ try {
     <button class="primary full" id="ragSend" type="button">Отправить в нейросеть</button>
     <div class="rag-answer" id="ragAnswer"></div>
     <div class="sources" id="ragSources"></div>
+  </div>
+</section>
+
+<!-- Настройки агента -->
+<section class="sheet agent-settings-sheet" id="agentSettingsSheet" hidden role="dialog" aria-modal="true" aria-label="Настройки агента">
+  <div class="sheet-grip" aria-hidden="true"></div>
+  <header class="sheet-head">
+    <h3>Настройки агента</h3>
+    <button class="icon-btn close-sheet" data-close-sheet type="button" aria-label="Закрыть настройки">×</button>
+  </header>
+  <div class="sheet-scroll">
+    <div class="field">
+      <label for="agentProvider">Провайдер</label>
+      <select id="agentProvider">
+        <option value="gemini">Google Gemini API</option>
+        <option value="openai">OpenAI-совместимый (OpenRouter, DeepSeek, Groq…)</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="agentBaseUrl">Base URL</label>
+      <input id="agentBaseUrl" type="text" autocomplete="off" spellcheck="false" placeholder="https://generativelanguage.googleapis.com">
+      <div class="hint small" id="agentBaseHint">Для Gemini можно оставить пустым — используется официальный адрес.</div>
+    </div>
+    <div class="field">
+      <label for="agentApiKey">API-ключ</label>
+      <input id="agentApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="Ключ провайдера">
+    </div>
+    <label class="check-row">
+      <input type="checkbox" id="agentRemember">
+      <span>Хранить ключ на устройстве (localStorage). По умолчанию ключ живёт только до закрытия вкладки.</span>
+    </label>
+    <div class="agent-settings-grid">
+      <div class="field">
+        <label for="agentLiteModel">Модель lite</label>
+        <input id="agentLiteModel" type="text" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="agentDeepModel">Модель deep</label>
+        <input id="agentDeepModel" type="text" autocomplete="off" spellcheck="false">
+      </div>
+    </div>
+    <div class="agent-settings-grid">
+      <div class="field">
+        <label for="agentThinkingLevel">thinkingLevel</label>
+        <select id="agentThinkingLevel">
+          <option value="minimal">minimal</option>
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+          <option value="xhigh">xhigh</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="agentStrategy">Стратегия</label>
+        <select id="agentStrategy">
+          <option value="handoff">handoff — Lite → Hydrogen</option>
+          <option value="full">full — Hydrogen сразу</option>
+        </select>
+      </div>
+    </div>
+    <div class="agent-toggle-grid">
+      <label class="toggle agent-toggle-row"><input type="checkbox" id="agentDecision"><span class="toggle-track"></span><span>Decision 1</span></label>
+      <label class="toggle agent-toggle-row"><input type="checkbox" id="agentAutoFallback"><span class="toggle-track"></span><span>auto_fallback</span></label>
+    </div>
+    <div class="field">
+      <label for="agentLimitPreset">Пресет лимитов</label>
+      <select id="agentLimitPreset">
+        <option value="short">Короткий · 4 шага</option>
+        <option value="standard">Стандартный · 8 шагов</option>
+        <option value="extended">Расширенный · 16 шагов</option>
+      </select>
+      <div class="hint small" id="agentLimitsInfo"></div>
+    </div>
+    <p class="hint small">Ключ и настройки хранятся только в этом браузере. В облако уходят лишь запрос и найденные фрагменты, необходимые для ответа.</p>
+    <div class="row wrap agent-settings-actions">
+      <button class="primary" id="agentSaveSettings" type="button">Сохранить</button>
+      <button class="danger" id="agentForgetKey" type="button">Забыть ключ</button>
+    </div>
   </div>
 </section>
 

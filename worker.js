@@ -39,6 +39,29 @@ let modelProgress = { loaded: 0, total: 0, pct: 0, file: '' };
 const postingsCache = new Map();
 let stemEnabled = false;
 let docTitleTokens = [];
+const AGENT_LIMITS = Object.freeze({
+  max_steps: 8,
+  max_searches: 12,
+  max_reads: 20,
+  max_read_docs: 15,
+  max_read_chars: 60000,
+  max_list_rows: 100,
+  search_limit: 8,
+  search_max_limit: 12,
+  read_max_chunks: 8,
+  read_max_chars: 12000,
+  search_in_default_limit: 6,
+  search_in_max_limit: 8,
+  list_default_limit: 20,
+  list_max_limit: 50,
+  list_account_only_limit: 25,
+  grep_default_limit: 10,
+  grep_max_limit: 20,
+  grep_pattern: 200,
+  budget_warn_remaining: 2,
+});
+const AGENT_SEM_NOTE = 'Семантика недоступна: модель не загружена, использован лексический поиск.';
+let agentSessions = new Map();
 
 function post(msg, transfer) {
   self.postMessage(msg, transfer || []);
@@ -651,6 +674,644 @@ function joinChunksWithRanges(parts) {
   return { text: out, ranges };
 }
 
+/* ---------- Агентские инструменты ---------- */
+
+function agentAsInt(value, def, low, high) {
+  const n = Number.parseInt(value, 10);
+  const v = Number.isFinite(n) ? n : def;
+  return Math.max(low, Math.min(high, v));
+}
+
+function agentAsBool(value) {
+  if (value === true) return true;
+  return /^(1|true|yes|on)$/i.test(String(value ?? '').trim());
+}
+
+function agentNormalizeAccount(value) {
+  const text = String(value ?? '').trim();
+  if (!text || text === 'Все' || text === 'all' || text === 'any' || text === 'Все аккаунты') return null;
+  return text;
+}
+
+function agentDateArg(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(text);
+  if (!m) throw new Error('Дата должна быть в формате YYYY-MM-DD');
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
+    throw new Error('Дата должна быть в формате YYYY-MM-DD');
+  }
+  return `${m[1]}-${m[2]}-${m[3]}`;
+}
+
+function agentDateDisplay(doc) {
+  const raw = doc ? (doc.ct || doc.mt || '') : '';
+  if (typeof raw === 'number' || (typeof raw === 'string' && /^\d{10,13}(\.\d+)?$/.test(raw.trim()))) {
+    let n = Number(raw);
+    if (Number.isFinite(n)) {
+      if (n < 1e12) n *= 1000;
+      const d = new Date(n);
+      if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+    }
+  }
+  return String(raw || '');
+}
+
+function agentDateKey(doc) {
+  return agentDateDisplay(doc).slice(0, 10);
+}
+
+function newAgentSession() {
+  return {
+    refs: new Map(),
+    byDoc: new Map(),
+    sources: new Map(),
+    sourceChunks: new Map(),
+    candidateScore: new Map(),
+    readRefs: new Set(),
+    readDocs: new Set(),
+    cancelledTokens: new Set(),
+    searches: 0,
+    reads: 0,
+    readChars: 0,
+    listRows: 0,
+    account: null,
+  };
+}
+
+function agentSession(sessionId) {
+  const key = String(sessionId || 'default');
+  let session = agentSessions.get(key);
+  if (!session) {
+    session = newAgentSession();
+    agentSessions.set(key, session);
+  }
+  return session;
+}
+
+function resetAgentSession(sessionId, account) {
+  const session = newAgentSession();
+  session.account = agentNormalizeAccount(account);
+  agentSessions.set(String(sessionId || 'default'), session);
+  return session;
+}
+
+function agentCancelled(session, ctx) {
+  return !!ctx.cancelToken && session.cancelledTokens.has(ctx.cancelToken);
+}
+
+function agentBudget(ctx) {
+  const maxSteps = Math.max(1, Number(ctx.maxSteps) || AGENT_LIMITS.max_steps);
+  const index = Math.max(0, Number(ctx.step) || 0);
+  const remaining = Math.max(0, maxSteps - index - 1);
+  const budget = {
+    step: index + 1,
+    max_steps: maxSteps,
+    remaining_steps: remaining,
+  };
+  if (remaining <= AGENT_LIMITS.budget_warn_remaining) {
+    budget.warning = `Осталось шагов: ${remaining}. Завершай исследование и формируй ответ.`;
+  }
+  return budget;
+}
+
+function agentEnsureRef(session, docIndex) {
+  const doc = meta.docs[docIndex];
+  if (!doc) throw new Error('Диалог не найден');
+  const existing = session.byDoc.get(docIndex);
+  if (existing) return existing;
+  const ref = `S${session.refs.size + 1}`;
+  session.refs.set(ref, docIndex);
+  session.byDoc.set(docIndex, ref);
+  session.sources.set(ref, {
+    ref,
+    doc: docIndex,
+    title: doc.title || '',
+    account: doc.acc || '',
+    date: agentDateDisplay(doc),
+    chunks: Number(doc.nc || 0),
+  });
+  return ref;
+}
+
+function agentDocForRef(session, ref) {
+  const docIndex = session.refs.get(String(ref || '').trim());
+  if (docIndex === undefined) {
+    throw new Error(`Неизвестный ref: ${ref}. Используй ref из карточек поиска.`);
+  }
+  return docIndex;
+}
+
+function agentRememberSource(session, ref, matchedChunks, score, title) {
+  const source = session.sources.get(ref);
+  if (!source) return;
+  let chunks = session.sourceChunks.get(ref);
+  if (!chunks) {
+    chunks = new Set();
+    session.sourceChunks.set(ref, chunks);
+  }
+  for (const value of matchedChunks || []) {
+    const chunk = Number(value);
+    if (Number.isInteger(chunk) && chunk >= 0) chunks.add(chunk);
+  }
+  if (score !== undefined && score !== null) {
+    const value = Number(score);
+    if (Number.isFinite(value)) {
+      session.candidateScore.set(ref, Math.max(session.candidateScore.get(ref) ?? 0, value));
+    }
+  }
+  if (title && !source.title) source.title = String(title);
+}
+
+function agentSourcesSnapshot(sessionId) {
+  const session = agentSessions.get(String(sessionId || 'default'));
+  if (!session) return [];
+  const out = [];
+  for (const source of session.sources.values()) {
+    const item = { ...source };
+    const chunks = [...(session.sourceChunks.get(source.ref) || [])].sort((a, b) => a - b);
+    item.matched_chunks = chunks.slice(0, 40);
+    const chunkList = source.doc !== undefined ? (docChunks[source.doc] || []) : [];
+    item.matched_ci = item.matched_chunks
+      .map((local) => chunkList[local])
+      .filter((ci) => ci !== undefined);
+    if (item.matched_chunks.length) item.chunk = item.matched_chunks[0];
+    const score = session.candidateScore.get(source.ref);
+    if (score !== undefined) item.score = Math.round(score * 10000) / 10000;
+    out.push(item);
+  }
+  return out;
+}
+
+function agentAllowedDocs(session, args) {
+  const account = agentNormalizeAccount(session.account) || agentNormalizeAccount(args.account);
+  const from = agentDateArg(args.date_from);
+  const to = agentDateArg(args.date_to);
+  if (!account && !from && !to) return null;
+  const allowed = new Set();
+  meta.docs.forEach((doc, index) => {
+    if (account && doc.acc !== account) return;
+    const day = agentDateKey(doc);
+    if (from && (!day || day < from)) return;
+    if (to && (!day || day > to)) return;
+    allowed.add(index);
+  });
+  return allowed;
+}
+
+function agentSnippet(text, query, radius = 160) {
+  const raw = String(text || '');
+  if (!raw) return '';
+  const needle = String(query || '').trim().toLowerCase();
+  const lower = raw.toLowerCase();
+  let at = needle ? lower.indexOf(needle) : -1;
+  if (at < 0) {
+    for (const token of tokenize(needle, false).slice(0, 8)) {
+      if (!token) continue;
+      at = lower.indexOf(token);
+      if (at >= 0) break;
+    }
+  }
+  let start;
+  let end;
+  if (at < 0) {
+    start = 0;
+    end = Math.min(raw.length, radius * 2);
+  } else {
+    start = Math.max(0, at - radius);
+    end = Math.min(raw.length, at + radius);
+  }
+  let out = raw.slice(start, end).replace(/\s+/g, ' ').trim();
+  if (start > 0) out = '…' + out;
+  if (end < raw.length) out += '…';
+  return out;
+}
+
+function agentSnippetAt(text, at, matchLen, radius = 160) {
+  const raw = String(text || '');
+  if (!raw) return '';
+  const start = Math.max(0, at - radius);
+  const end = Math.min(raw.length, at + Math.max(1, matchLen) + radius);
+  let out = raw.slice(start, end).replace(/\s+/g, ' ').trim();
+  if (start > 0) out = '…' + out;
+  if (end < raw.length) out += '…';
+  return out;
+}
+
+function agentLexicalHits(query, allowed, titleBoost) {
+  const scores = bm25Scores(tokenize(query));
+  if (titleBoost) applyTitleBoost(scores, query);
+  if (allowed) {
+    for (let i = 0; i < scores.length; i++) {
+      if (!allowed.has(docIdx[i])) scores[i] = 0;
+    }
+  }
+  const candidates = topChunks(scores, 400);
+  const qLower = query.toLowerCase();
+  for (const item of candidates) {
+    if (getText(item.ci).toLowerCase().includes(qLower)) item.score += 0.9;
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates;
+}
+
+async function agentSemanticHits(query, allowed, backend) {
+  const qvec = await embedQuery(query, backend);
+  return topChunks(vectorScores(qvec, allowed), 400);
+}
+
+function agentGroupDocs(hits) {
+  const byDoc = new Map();
+  for (const hit of hits) {
+    const doc = docIdx[hit.ci];
+    if (doc === undefined) continue;
+    let cur = byDoc.get(doc);
+    if (!cur) {
+      cur = { doc, bestCi: hit.ci, bestScore: hit.score, chunks: new Set() };
+      byDoc.set(doc, cur);
+    }
+    if (hit.score > cur.bestScore) {
+      cur.bestScore = hit.score;
+      cur.bestCi = hit.ci;
+    }
+    const local = (docChunks[doc] || []).indexOf(hit.ci);
+    if (local >= 0) cur.chunks.add(local);
+  }
+  return [...byDoc.values()].sort((a, b) => b.bestScore - a.bestScore);
+}
+
+async function toolSearchDialogs(args, session, ctx) {
+  const query = String(args.query ?? '').trim();
+  if (!query) throw new Error('Пустой query');
+  if (session.searches >= AGENT_LIMITS.max_searches) {
+    throw new Error('Лимит поисковых запросов на сессию исчерпан');
+  }
+  if (agentCancelled(session, ctx)) throw new Error('Агент остановлен');
+  session.searches += 1;
+  let mode = String(args.mode || 'hybrid');
+  if (!['hybrid', 'lexical', 'semantic'].includes(mode)) mode = 'hybrid';
+  const limit = agentAsInt(
+    args.limit,
+    AGENT_LIMITS.search_limit,
+    1,
+    AGENT_LIMITS.search_max_limit,
+  );
+  const allowed = agentAllowedDocs(session, args);
+  const ready = isModelReady(ctx.backend);
+  let hits = [];
+  let actualMode = mode;
+  let note = '';
+  if (mode === 'lexical' || !ready) {
+    hits = agentLexicalHits(query, allowed, true);
+    if (mode !== 'lexical') {
+      actualMode = 'lexical';
+      note = AGENT_SEM_NOTE;
+    }
+  } else if (mode === 'semantic') {
+    try {
+      hits = await agentSemanticHits(query, allowed, ctx.backend);
+    } catch (e) {
+      hits = agentLexicalHits(query, allowed, true);
+      actualMode = 'lexical';
+      note = AGENT_SEM_NOTE;
+    }
+  } else {
+    const lex = agentLexicalHits(query, allowed, true);
+    try {
+      const sem = await agentSemanticHits(query, allowed, ctx.backend);
+      hits = rrf([sem.slice(0, RRF_POOL), lex.slice(0, RRF_POOL)]);
+    } catch (e) {
+      hits = lex;
+      actualMode = 'lexical';
+      note = AGENT_SEM_NOTE;
+    }
+  }
+  if (allowed) hits = hits.filter((hit) => allowed.has(docIdx[hit.ci]));
+  const docs = agentGroupDocs(hits);
+  const items = [];
+  for (const grouped of docs.slice(0, limit)) {
+    const doc = meta.docs[grouped.doc];
+    const ref = agentEnsureRef(session, grouped.doc);
+    const matched = [...grouped.chunks].sort((a, b) => a - b);
+    agentRememberSource(session, ref, matched, grouped.bestScore, doc.title || '');
+    items.push({
+      ref,
+      title: doc.title || '',
+      account: doc.acc || '',
+      date: agentDateDisplay(doc),
+      chunks: Number(doc.nc || 0),
+      matched_chunks: matched.slice(0, 5),
+      snippet: agentSnippet(getText(grouped.bestCi), query),
+      needs_neighbors: false,
+    });
+  }
+  return { items, mode: actualMode, note };
+}
+
+async function toolReadDialog(args, session, ctx) {
+  const ref = String(args.ref ?? '').trim();
+  const doc = agentDocForRef(session, ref);
+  if (session.reads >= AGENT_LIMITS.max_reads) {
+    throw new Error('Лимит чтений на сессию исчерпан');
+  }
+  if (!session.readDocs.has(doc) && session.readDocs.size >= AGENT_LIMITS.max_read_docs) {
+    throw new Error('Лимит уникальных прочитанных диалогов исчерпан');
+  }
+  if (agentCancelled(session, ctx)) throw new Error('Агент остановлен');
+  const info = meta.docs[doc];
+  const chunkList = docChunks[doc] || [];
+  const nc = Number(info.nc || chunkList.length || 0);
+  let start = agentAsInt(args.chunk_start, 0, 0, 100000);
+  if (nc > 0) start = Math.min(start, nc - 1);
+  else start = 0;
+  let end = args.chunk_end !== undefined && args.chunk_end !== null
+    ? agentAsInt(args.chunk_end, 0, 0, 100000)
+    : Math.min(Math.max(0, nc - 1), start + AGENT_LIMITS.read_max_chunks - 1);
+  if (nc > 0) end = Math.min(end, nc - 1);
+  else end = 0;
+  end = Math.min(Math.max(start, end), start + AGENT_LIMITS.read_max_chunks - 1);
+  const parts = [];
+  for (let local = start; local <= end && nc > 0; local++) {
+    const ci = chunkList[local];
+    if (ci !== undefined) parts.push({ ci, text: getText(ci) });
+  }
+  const joined = joinChunksWithRanges(parts);
+  let text = joined.text;
+  let truncated = end < nc - 1;
+  if (text.length > AGENT_LIMITS.read_max_chars) {
+    text = text.slice(0, AGENT_LIMITS.read_max_chars);
+    truncated = true;
+  }
+  if (session.readChars + text.length > AGENT_LIMITS.max_read_chars) {
+    throw new Error('Бюджет прочитанных символов исчерпан; опирайся на уже прочитанное.');
+  }
+  session.reads += 1;
+  session.readChars += text.length;
+  session.readDocs.add(doc);
+  session.readRefs.add(ref);
+  const range = [];
+  for (let local = start; local <= end; local++) range.push(local);
+  agentRememberSource(session, ref, range, undefined, info.title || '');
+  return {
+    ref,
+    title: info.title || '',
+    date: agentDateDisplay(info),
+    chunks_total: nc,
+    chunk_start: start,
+    chunk_end: end,
+    text,
+    truncated,
+  };
+}
+
+async function toolSearchInDialog(args, session, ctx) {
+  const ref = String(args.ref ?? '').trim();
+  const doc = agentDocForRef(session, ref);
+  const query = String(args.query ?? '').trim();
+  if (!query) throw new Error('Пустой query');
+  if (session.searches >= AGENT_LIMITS.max_searches) {
+    throw new Error('Лимит поисковых запросов на сессию исчерпан');
+  }
+  if (agentCancelled(session, ctx)) throw new Error('Агент остановлен');
+  session.searches += 1;
+  let mode = String(args.mode || 'hybrid');
+  if (!['hybrid', 'lexical', 'semantic'].includes(mode)) mode = 'hybrid';
+  const limit = agentAsInt(
+    args.limit,
+    AGENT_LIMITS.search_in_default_limit,
+    1,
+    AGENT_LIMITS.search_in_max_limit,
+  );
+  const allowed = new Set([doc]);
+  const ready = isModelReady(ctx.backend);
+  let hits = [];
+  let actualMode = mode;
+  let note = '';
+  if (mode === 'lexical' || !ready) {
+    hits = agentLexicalHits(query, allowed, false);
+    if (mode !== 'lexical') {
+      actualMode = 'lexical';
+      note = AGENT_SEM_NOTE;
+    }
+  } else if (mode === 'semantic') {
+    try {
+      hits = await agentSemanticHits(query, allowed, ctx.backend);
+    } catch (e) {
+      hits = agentLexicalHits(query, allowed, false);
+      actualMode = 'lexical';
+      note = AGENT_SEM_NOTE;
+    }
+  } else {
+    const lex = agentLexicalHits(query, allowed, false);
+    try {
+      const sem = await agentSemanticHits(query, allowed, ctx.backend);
+      hits = rrf([sem.slice(0, RRF_POOL), lex.slice(0, RRF_POOL)]);
+    } catch (e) {
+      hits = lex;
+      actualMode = 'lexical';
+      note = AGENT_SEM_NOTE;
+    }
+  }
+  const chunkList = docChunks[doc] || [];
+  const matches = [];
+  const matchedLocal = [];
+  for (const hit of hits.slice(0, limit)) {
+    if (!allowed.has(docIdx[hit.ci])) continue;
+    const local = chunkList.indexOf(hit.ci);
+    if (local < 0) continue;
+    matchedLocal.push(local);
+    matches.push({ chunk: local, snippet: agentSnippet(getText(hit.ci), query) });
+  }
+  session.readRefs.add(ref);
+  agentRememberSource(session, ref, matchedLocal);
+  return { ref, matches, mode: actualMode, note };
+}
+
+async function toolListDialogs(args, session, ctx) {
+  const title = String(args.title_contains ?? '').trim();
+  const from = agentDateArg(args.date_from);
+  const to = agentDateArg(args.date_to);
+  const account = agentNormalizeAccount(session.account) || agentNormalizeAccount(args.account);
+  if (!title && !from && !to && !account) {
+    throw new Error('Нужен хотя бы один фильтр: title_contains, даты или account');
+  }
+  if (agentCancelled(session, ctx)) throw new Error('Агент остановлен');
+  const remaining = Math.max(0, AGENT_LIMITS.max_list_rows - session.listRows);
+  if (remaining <= 0) throw new Error('Лимит строк list_dialogs на сессию исчерпан');
+  let limit = agentAsInt(
+    args.limit,
+    AGENT_LIMITS.list_default_limit,
+    1,
+    AGENT_LIMITS.list_max_limit,
+  );
+  if (account && !title && !from && !to) {
+    limit = Math.min(limit, AGENT_LIMITS.list_account_only_limit);
+  }
+  limit = Math.min(limit, remaining);
+  const needle = title.toLowerCase();
+  const rows = [];
+  meta.docs.forEach((doc, index) => {
+    if (account && doc.acc !== account) return;
+    const day = agentDateKey(doc);
+    if (from && (!day || day < from)) return;
+    if (to && (!day || day > to)) return;
+    if (needle && !String(doc.title || '').toLowerCase().includes(needle)) return;
+    rows.push({
+      doc: index,
+      title: String(doc.title || ''),
+      account: doc.acc || '',
+      date: agentDateDisplay(doc),
+      day,
+      chunks: Number(doc.nc || 0),
+    });
+  });
+  const total = rows.length;
+  const sort = String(args.sort || 'date_desc');
+  const titleCmp = (a, b) => a.title.toLowerCase().localeCompare(b.title.toLowerCase(), 'ru') || a.doc - b.doc;
+  rows.sort((a, b) => {
+    if (sort === 'title') return titleCmp(a, b);
+    if (sort === 'chunks') return b.chunks - a.chunks || titleCmp(a, b);
+    if (sort === 'date_asc') return String(a.day).localeCompare(String(b.day)) || titleCmp(a, b);
+    return String(b.day).localeCompare(String(a.day)) || titleCmp(a, b);
+  });
+  const slice = rows.slice(0, limit);
+  const items = slice.map((row) => {
+    const ref = agentEnsureRef(session, row.doc);
+    agentRememberSource(session, ref, [], undefined, row.title);
+    return {
+      ref,
+      title: row.title,
+      account: row.account,
+      date: row.date,
+      chunks: row.chunks,
+    };
+  });
+  session.listRows += items.length;
+  return { items, total, shown: items.length };
+}
+
+function agentValidateRegex(pattern) {
+  if (pattern.length > AGENT_LIMITS.grep_pattern) {
+    throw new Error(`Шаблон длиннее ${AGENT_LIMITS.grep_pattern} символов`);
+  }
+  if (/\\[1-9]/.test(pattern)) {
+    throw new Error('Backreference в шаблоне не поддерживается');
+  }
+  if (/\(\?(?!:)/.test(pattern)) {
+    throw new Error('Lookaround и именованные группы не поддерживаются');
+  }
+  if (/\([^)]*[*+?][^)]*\)[*+?{]/.test(pattern)) {
+    throw new Error('Вложенные квантификаторы не поддерживаются');
+  }
+}
+
+async function toolGrepExact(args, session, ctx) {
+  const pattern = String(args.pattern ?? '').trim();
+  if (!pattern) throw new Error('Пустой pattern');
+  if (agentCancelled(session, ctx)) throw new Error('Агент остановлен');
+  const regexMode = agentAsBool(args.regex);
+  let matcher = null;
+  let needle = '';
+  if (regexMode) {
+    agentValidateRegex(pattern);
+    try {
+      matcher = new RegExp(pattern, 'i');
+    } catch (e) {
+      throw new Error('Некорректный regex: ' + (e?.message || String(e)));
+    }
+  } else {
+    needle = pattern.toLowerCase();
+  }
+  const remaining = Math.max(0, AGENT_LIMITS.max_list_rows - session.listRows);
+  if (remaining <= 0) throw new Error('Лимит строк grep_exact на сессию исчерпан');
+  const limit = Math.min(
+    agentAsInt(args.limit, AGENT_LIMITS.grep_default_limit, 1, AGENT_LIMITS.grep_max_limit),
+    remaining,
+  );
+  const allowed = agentAllowedDocs(session, args);
+  const docs = [];
+  meta.docs.forEach((_, index) => {
+    if (!allowed || allowed.has(index)) docs.push(index);
+  });
+  const items = [];
+  let count = 0;
+  let stopped = false;
+  let scanned = 0;
+  outer: for (const doc of docs) {
+    const chunks = docChunks[doc] || [];
+    for (let local = 0; local < chunks.length; local++) {
+      scanned += 1;
+      if (scanned % 100 === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (agentCancelled(session, ctx)) {
+          stopped = true;
+          break outer;
+        }
+      }
+      const ci = chunks[local];
+      const text = getText(ci);
+      let at = -1;
+      let match = '';
+      if (regexMode) {
+        matcher.lastIndex = 0;
+        const found = matcher.exec(text);
+        if (found) {
+          at = found.index;
+          match = found[0] || '';
+        }
+      } else {
+        at = text.toLowerCase().indexOf(needle);
+        if (at >= 0) match = text.slice(at, at + needle.length);
+      }
+      if (at < 0) continue;
+      count += 1;
+      if (items.length >= limit) continue;
+      const ref = agentEnsureRef(session, doc);
+      agentRememberSource(session, ref, [local], 0.5);
+      items.push({
+        ref,
+        chunk: local,
+        match: String(match).slice(0, 200),
+        snippet: agentSnippetAt(text, at, match.length),
+      });
+    }
+  }
+  session.listRows += items.length;
+  return { items, count, regex: regexMode, stopped };
+}
+
+async function runAgentTool(name, args, ctx) {
+  const session = agentSession(ctx.sessionId);
+  if (agentCancelled(session, ctx)) throw new Error('Агент остановлен');
+  let result;
+  switch (name) {
+    case 'search_dialogs':
+      result = await toolSearchDialogs(args || {}, session, ctx);
+      break;
+    case 'read_dialog':
+      result = await toolReadDialog(args || {}, session, ctx);
+      break;
+    case 'search_in_dialog':
+      result = await toolSearchInDialog(args || {}, session, ctx);
+      break;
+    case 'list_dialogs':
+      result = await toolListDialogs(args || {}, session, ctx);
+      break;
+    case 'grep_exact':
+      result = await toolGrepExact(args || {}, session, ctx);
+      break;
+    default:
+      throw new Error(`Неизвестный инструмент: ${name}`);
+  }
+  if (!result || typeof result !== 'object') result = { result };
+  result._budget = agentBudget(ctx);
+  return result;
+}
+
 /* ---------- Поиск ---------- */
 
 async function search({ id, query, mode, acc, backend }) {
@@ -771,6 +1432,7 @@ self.onmessage = async (event) => {
         await dbClear();
         meta = vecs = scales = docIdx = flags = bm = texts = docChunks = null;
         textBuf = textStarts = textLens = null;
+        agentSessions.clear();
         post({ type: 'cleared', id: msg.id });
         break;
       }
@@ -837,6 +1499,38 @@ self.onmessage = async (event) => {
         emitModelState();
         break;
       }
+      case 'agent-reset': {
+        const session = resetAgentSession(msg.sessionId, msg.account);
+        post({ type: 'agent-reset', id: msg.id, sessionId: msg.sessionId || 'default', account: session.account });
+        break;
+      }
+      case 'agent-cancel': {
+        const session = agentSession(msg.sessionId);
+        session.cancelledTokens.add(String(msg.cancelToken || msg.token || ''));
+        post({ type: 'agent-cancelled', id: msg.id, sessionId: msg.sessionId || 'default' });
+        break;
+      }
+      case 'agent-sources': {
+        post({
+          type: 'agent-sources',
+          id: msg.id,
+          sessionId: msg.sessionId || 'default',
+          items: agentSourcesSnapshot(msg.sessionId),
+        });
+        break;
+      }
+      case 'tool': {
+        if (!meta) throw new Error('База не загружена');
+        const result = await runAgentTool(msg.name, msg.args || {}, {
+          sessionId: msg.sessionId || 'default',
+          cancelToken: String(msg.cancelToken || ''),
+          step: Number.isFinite(Number(msg.step)) ? Number(msg.step) : 0,
+          maxSteps: Number.isFinite(Number(msg.maxSteps)) ? Number(msg.maxSteps) : AGENT_LIMITS.max_steps,
+          backend: msg.backend,
+        });
+        post({ type: 'tool-result', id: msg.id, name: msg.name, result });
+        break;
+      }
       default:
         post({ type: 'error', text: 'Неизвестная команда: ' + msg.type });
     }
@@ -863,6 +1557,7 @@ function applyBundle(b) {
   }
   bm = parseBm25(b.bm25);
   postingsCache.clear();
+  agentSessions.clear();
   stemEnabled = String(meta.tokenizer || '').includes('snowball-ru');
   docTitleTokens = meta.docs.map((d) => new Set(tokenize(String(d.title || ''))));
   docChunks = meta.docs.map(() => []);

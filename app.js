@@ -1,4 +1,9 @@
-/* UI-слой PWA (Этап 2): поиск, История, Избранное, офлайн-ридер, корзина контекста, настройки. */
+/* UI-слой PWA (Этап 3): поиск, История, Избранное, офлайн-ридер, корзина контекста, настройки, агент. */
+import {
+  AgentRunner, LLMCancelled, buildTrace, exportAgentMarkdown, emptyUsage,
+  loadAgentContract, getAgentContract, DEFAULT_GEMINI_BASE, LITE_MODEL, DEEP_MODEL,
+} from './agent.js';
+
 const worker = new Worker('./worker.js', { type: 'module' });
 worker.onerror = (event) => {
   console.error('worker error', event.message, event.filename, event.lineno);
@@ -14,8 +19,13 @@ const LS = {
   apiRemember: 'airag.api.remember',
   theme: 'airag.theme',
   favorites: 'airag.favorites.v1',
+  agent: 'airag.agent.cfg',
+  agentKey: 'airag.agent.key',
+  syncUrl: 'airag.sync.url',
+  syncOnOpen: 'airag.sync.onopen',
+  syncSeen: 'airag.sync.seen',
 };
-const SHEET_IDS = ['readerSheet', 'contextSheet', 'ragSheet'];
+const SHEET_IDS = ['readerSheet', 'contextSheet', 'ragSheet', 'agentSettingsSheet'];
 
 function loadJson(key, fallback) {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch (e) { return fallback; }
@@ -35,10 +45,44 @@ function loadApi() {
   try { return { ...API_DEFAULT, ...(JSON.parse(raw) || {}) }; } catch (e) { return { ...API_DEFAULT }; }
 }
 
+function agentDefaultSettings() {
+  return {
+    provider: 'gemini',
+    base: '',
+    liteModel: LITE_MODEL,
+    deepModel: DEEP_MODEL,
+    thinkingLevel: 'medium',
+    decision: true,
+    autoFallback: true,
+    strategy: 'handoff',
+    preset: 'standard',
+    remember: false,
+    apiKey: '',
+  };
+}
+
+function loadAgentSettings() {
+  const defs = agentDefaultSettings();
+  const saved = loadJson(LS.agent, {});
+  const cfg = { ...defs, ...(saved && typeof saved === 'object' ? saved : {}) };
+  if (!['gemini', 'openai'].includes(cfg.provider)) cfg.provider = 'gemini';
+  if (!['minimal', 'low', 'medium', 'high', 'xhigh'].includes(cfg.thinkingLevel)) cfg.thinkingLevel = 'medium';
+  if (!['handoff', 'full'].includes(cfg.strategy)) cfg.strategy = 'handoff';
+  if (!['short', 'standard', 'extended'].includes(cfg.preset)) cfg.preset = 'standard';
+  cfg.decision = cfg.decision !== false;
+  cfg.autoFallback = cfg.autoFallback !== false;
+  cfg.remember = !!cfg.remember;
+  cfg.apiKey = (cfg.remember
+    ? localStorage.getItem(LS.agentKey)
+    : sessionStorage.getItem(LS.agentKey)) || '';
+  return cfg;
+}
+
 const settings = {
   u: loadJson(LS.u, {}),
   backend: localStorage.getItem(LS.backend) || 'wasm',
   api: loadApi(),
+  agent: loadAgentSettings(),
 };
 
 const state = {
@@ -68,6 +112,38 @@ const state = {
   apiAbort: null,
   pendingRerun: false,
   warming: false,
+  compareFrom: null,
+  updatingBase: false,
+  sync: {
+    url: loadSyncUrl(),
+    checkOnOpen: loadSyncOnOpen(),
+    seen: loadSyncSeen(),
+    status: '',
+    busy: false,
+    update: null,
+    fallback: '',
+    fallbackUrl: '',
+    error: '',
+  },
+  agent: {
+    turns: [],
+    history: [],
+    running: false,
+    mode: 'auto',
+    sessionId: 'pwa-' + Date.now().toString(36),
+    sessionReady: false,
+    runId: 0,
+    ctrl: null,
+    runner: null,
+    stopRequested: false,
+    route: '',
+    model: '',
+    decisions: [],
+    status: '',
+    lastFailed: null,
+    turnSeq: 0,
+    contractFailed: false,
+  },
 };
 
 /* ---------- Избранное ---------- */
@@ -212,7 +288,17 @@ worker.onmessage = (event) => {
         const p = pending.get(msg.id);
         pending.delete(msg.id);
         p.resolve(msg);
-        if (msg.type === 'unlocked' || msg.type === 'loaded') {
+        if (msg.type === 'unlocked') {
+          const cmp = applyMeta(msg.meta);
+          if (state.updatingBase) {
+            state.updatingBase = false;
+            toast('База обновлена без перезагрузки');
+            if (state.view !== 'base') showView('base');
+          } else {
+            toast(cmp || 'База открыта', cmp ? 6000 : 2400);
+            showView('search');
+          }
+        } else if (msg.type === 'loaded') {
           applyMeta(msg.meta);
           toast('База открыта');
           showView('search');
@@ -437,11 +523,15 @@ async function boot() {
   registerSw();
   applyTheme(currentTheme());
   wireUi();
+  agentRenderBadges();
   await refreshModelStatus();
   try {
     const status = await call('status');
     if (status.exists) {
       await call('load');
+      if (state.sync.checkOnOpen && state.sync.url) {
+        setTimeout(() => { void syncCheckUpdate({ silent: true }); }, 900);
+      }
     } else {
       showView('setup', { initial: true });
       setSetupStatus('База ещё не загружена на это устройство', false);
@@ -480,6 +570,7 @@ function registerSw() {
 }
 
 function applyMeta(meta) {
+  const oldSummary = state.compareFrom || '';
   state.meta = meta;
   state.stats = meta.stats;
   state.results = [];
@@ -500,6 +591,12 @@ function applyMeta(meta) {
   const hq = $('#historyQ');
   if (hq) hq.value = '';
   renderResults();
+  agentResetConversation();
+  if (oldSummary) {
+    state.compareFrom = null;
+    return `Сейчас: ${oldSummary} → Новый файл: ${baseSummary(meta)}`;
+  }
+  return '';
 }
 
 function renderStatusChip() {
@@ -556,6 +653,7 @@ function showView(name, opts = {}) {
   }
   if (name === 'history' && state.meta) renderHistory();
   if (name === 'base') renderSettings();
+  if (name === 'agent') agentOnShow();
 }
 
 /* ---------- Прочее ---------- */
@@ -980,7 +1078,7 @@ function renderMarkdown(text, query) {
   return src;
 }
 
-function renderTurn(t, k) {
+function renderTurn(t, k, query = '') {
   const cls = t.role === 'user' ? 'turn turn-user' : 'turn turn-model';
   const label = t.role === 'user' ? 'Вы · U' : 'Модель · M';
   return `<div class="${cls}" data-turn="${k}">
@@ -990,7 +1088,7 @@ function renderTurn(t, k) {
       <button class="mini-icon copy-turn" type="button" data-copy-turn="${k}" title="Копировать реплику" aria-label="Копировать реплику">${SVG.copy}</button>
       <button class="mini-icon add-turn" type="button" data-add-turn="${k}" title="Добавить реплику в корзину" aria-label="Реплику в корзину">${SVG.plus}</button>
     </div>
-    <div class="turn-body">${renderMarkdown(t.text, state.lastQuery)}</div>
+    <div class="turn-body">${renderMarkdown(t.text, query)}</div>
   </div>`;
 }
 
@@ -1000,7 +1098,7 @@ function updateReaderStar() {
   setStarButton($('#readerStar'), isFav(r.doc), 'reader');
 }
 
-async function openReader(docIndex, best) {
+async function openReader(docIndex, best, query = null) {
   if (!state.meta) return;
   const d = state.meta.docs[docIndex];
   if (!d) return;
@@ -1019,6 +1117,7 @@ async function openReader(docIndex, best) {
   state.reader = {
     docIndex, doc: d,
     best: best != null && Number.isFinite(Number(best)) ? Number(best) : null,
+    query: query != null ? String(query) : (state.lastQuery || ''),
     text: '', ranges: [], turns: [], bestTurn: -1,
   };
   updateReaderStar();
@@ -1050,11 +1149,12 @@ function renderReader() {
   r.bestTurn = bestTurn;
   const wrap = $('#docText');
   wrap.innerHTML = turns.length
-    ? turns.map((t, k) => renderTurn(t, k)).join('')
+    ? turns.map((t, k) => renderTurn(t, k, r.query)).join('')
     : '<div class="doc-placeholder">Диалог пуст</div>';
   if (bestTurn >= 0) {
     const el = wrap.children[bestTurn];
     if (el) {
+      el.classList.add('hit-turn');
       const mk = el.querySelector('mark');
       if (mk) mk.classList.add('hit-primary');
     }
@@ -1431,6 +1531,7 @@ function renderSettings() {
     if (statePill) statePill.textContent = 'пусто';
     renderBackendSeg();
     renderBaseSem();
+    renderSyncPanel();
     return;
   }
   const basePill = $('#baseState');
@@ -1444,6 +1545,7 @@ function renderSettings() {
     <div class="kv"><span>Фрагментов</span><b>${st.chunks.toLocaleString('ru-RU')}</b></div>
     <div class="kv"><span>Текста</span><b>${size} MB</b></div>
     <div class="kv"><span>Собрано</span><b>${escapeHtml(state.meta.built_at ? formatDay(state.meta.built_at) : '—')}</b></div>
+    <div class="kv"><span>Версия</span><b>v${escapeHtml(String(state.meta.version ?? 1))} · chunk_ver ${escapeHtml(String(state.meta.chunk_ver ?? 2))} · ${escapeHtml(String(state.meta.dims ?? 384))} dims</b></div>
     <div class="kv"><span>Модель</span><b>${escapeHtml(state.meta.model || 'e5-small')}</b></div>
   `;
 
@@ -1465,6 +1567,7 @@ function renderSettings() {
 
   renderBackendSeg();
   renderBaseSem();
+  renderSyncPanel();
 }
 
 async function testApi() {
@@ -1501,6 +1604,1568 @@ async function testApi() {
   }
 }
 
+/* ---------- Агент (Этап 3) ---------- */
+
+const AGENT_PRESETS = {
+  short: { max_steps: 4, max_searches: 6, max_reads: 10, label: 'Короткий' },
+  standard: { max_steps: 8, max_searches: 12, max_reads: 20, label: 'Стандартный' },
+  extended: { max_steps: 16, max_searches: 24, max_reads: 40, label: 'Расширенный' },
+};
+
+const AGENT_PHASE_TITLES = {
+  search: 'Поиск',
+  read: 'Чтение',
+  answer: 'Формирование ответа',
+  forced_synthesis: 'Формирование ответа',
+  instant: 'Поиск',
+};
+
+function agentNewSessionId() {
+  return 'pwa-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+}
+
+function persistAgentSettings() {
+  const cfg = { ...settings.agent };
+  const key = String(cfg.apiKey || '');
+  delete cfg.apiKey;
+  try {
+    localStorage.setItem(LS.agent, JSON.stringify(cfg));
+    if (!key) {
+      localStorage.removeItem(LS.agentKey);
+      sessionStorage.removeItem(LS.agentKey);
+    } else if (cfg.remember) {
+      localStorage.setItem(LS.agentKey, key);
+      sessionStorage.removeItem(LS.agentKey);
+    } else {
+      sessionStorage.setItem(LS.agentKey, key);
+      localStorage.removeItem(LS.agentKey);
+    }
+  } catch (e) { /* ignore */ }
+}
+
+function agentFormatMs(ms) {
+  const n = Number(ms) || 0;
+  return n < 1000 ? `${Math.round(n)} мс` : `${(n / 1000).toFixed(1)} с`;
+}
+
+function agentSetStatus(text) {
+  state.agent.status = text || '';
+  const el = $('#agentStatus');
+  if (el) el.textContent = text || '';
+}
+
+function agentSetRunning(on) {
+  state.agent.running = !!on;
+  const send = $('#agentSend');
+  const stop = $('#agentStop');
+  if (send) send.disabled = !!on;
+  if (stop) stop.disabled = !on;
+  $$('#agentMode button').forEach((b) => { b.disabled = !!on; });
+}
+
+function agentRenderBadges() {
+  const modelEl = $('#agentModelBadge');
+  if (modelEl) {
+    const model = state.agent.model || settings.agent.liteModel || LITE_MODEL;
+    modelEl.textContent = `Модель: ${model}`;
+    modelEl.title = state.agent.route ? `Маршрут: ${state.agent.route} · модель: ${model}` : `Активная модель: ${model}`;
+  }
+  const decEl = $('#agentDecisionBadge');
+  if (!decEl) return;
+  const list = state.agent.decisions || [];
+  const last = list.length ? list[list.length - 1] : null;
+  decEl.classList.remove('ok', 'warn', 'err');
+  if (!last) {
+    decEl.textContent = 'Decision 1: —';
+    decEl.title = 'Decision 1 ещё не вызывался';
+    return;
+  }
+  if (last.skipped) {
+    decEl.textContent = 'Decision 1: пропущен';
+    decEl.classList.add('warn');
+  } else if (last.ok) {
+    decEl.textContent = `Decision 1: ok · ${Math.round(Number(last.ms) || 0)} мс`;
+    decEl.classList.add('ok');
+  } else {
+    decEl.textContent = 'Decision 1: fallback';
+    decEl.classList.add('err');
+  }
+  decEl.title = last.reason || decEl.textContent;
+}
+
+function agentOnShow() {
+  agentEnsureContract();
+  agentRenderBadges();
+  if (!state.agent.running && !state.agent.status) {
+    if (!state.meta) agentSetStatus('Откройте базу, чтобы агент искал по архиву');
+    else if (!settings.agent.apiKey && state.agent.mode !== 'fast') agentSetStatus('Укажите API-ключ в настройках');
+    else agentSetStatus('');
+  }
+  const input = $('#agentInput');
+  if (input && state.meta) setTimeout(() => { try { input.focus(); } catch (e) { /* ignore */ } }, 40);
+}
+
+async function agentEnsureContract() {
+  const cur = getAgentContract();
+  if (cur && Array.isArray(cur.tools) && cur.tools.length) return cur;
+  try {
+    state.agent.contractFailed = false;
+    return await loadAgentContract();
+  } catch (e) {
+    state.agent.contractFailed = true;
+    return getAgentContract();
+  }
+}
+
+function agentOpenSettings() {
+  agentRenderSettings();
+  openSheet('agentSettingsSheet');
+}
+
+function agentRenderLimitsInfo() {
+  const sel = $('#agentLimitPreset');
+  const info = $('#agentLimitsInfo');
+  if (!info || !sel) return;
+  const preset = AGENT_PRESETS[sel.value] || AGENT_PRESETS.standard;
+  info.textContent = `До ${preset.max_steps} шагов · ${preset.max_searches} поисков · ${preset.max_reads} чтений.`;
+}
+
+function agentRenderSettings() {
+  const cfg = settings.agent;
+  const setVal = (sel, val) => { const el = $(sel); if (el) el.value = val; };
+  const setCheck = (sel, val) => { const el = $(sel); if (el) el.checked = !!val; };
+  setVal('#agentProvider', cfg.provider);
+  setVal('#agentBaseUrl', cfg.base || '');
+  setVal('#agentApiKey', cfg.apiKey || '');
+  setVal('#agentLiteModel', cfg.liteModel || LITE_MODEL);
+  setVal('#agentDeepModel', cfg.deepModel || DEEP_MODEL);
+  setVal('#agentThinkingLevel', cfg.thinkingLevel || 'medium');
+  setVal('#agentStrategy', cfg.strategy || 'handoff');
+  setVal('#agentLimitPreset', cfg.preset || 'standard');
+  setCheck('#agentRemember', cfg.remember);
+  setCheck('#agentDecision', cfg.decision);
+  setCheck('#agentAutoFallback', cfg.autoFallback);
+  const base = $('#agentBaseUrl');
+  if (base) base.placeholder = cfg.provider === 'gemini' ? DEFAULT_GEMINI_BASE : 'https://api.openai.com/v1';
+  const hint = $('#agentBaseHint');
+  if (hint) {
+    hint.textContent = cfg.provider === 'gemini'
+      ? 'Для Gemini можно оставить пустым — используется официальный адрес.'
+      : 'Полный базовый URL OpenAI-совместимого API, например https://api.openai.com/v1.';
+  }
+  agentRenderLimitsInfo();
+}
+
+function agentReadSettingsForm() {
+  const cfg = settings.agent;
+  const val = (sel) => { const el = $(sel); return el ? String(el.value || '').trim() : ''; };
+  const checked = (sel) => { const el = $(sel); return !!(el && el.checked); };
+  cfg.provider = val('#agentProvider') === 'openai' ? 'openai' : 'gemini';
+  cfg.base = val('#agentBaseUrl');
+  cfg.apiKey = val('#agentApiKey');
+  cfg.remember = checked('#agentRemember');
+  cfg.liteModel = val('#agentLiteModel') || LITE_MODEL;
+  cfg.deepModel = val('#agentDeepModel') || DEEP_MODEL;
+  cfg.thinkingLevel = val('#agentThinkingLevel') || 'medium';
+  cfg.strategy = val('#agentStrategy') === 'full' ? 'full' : 'handoff';
+  const preset = val('#agentLimitPreset');
+  cfg.preset = AGENT_PRESETS[preset] ? preset : 'standard';
+  cfg.decision = checked('#agentDecision');
+  cfg.autoFallback = checked('#agentAutoFallback');
+}
+
+function agentSaveSettings() {
+  agentReadSettingsForm();
+  if (settings.agent.provider === 'openai' && !settings.agent.base) {
+    toast('Укажите Base URL для OpenAI-совместимого провайдера', 3600);
+    return;
+  }
+  persistAgentSettings();
+  agentRenderBadges();
+  closeSheets();
+  if (!state.agent.running && state.meta) {
+    if (state.agent.mode !== 'fast' && !settings.agent.apiKey) agentSetStatus('Укажите API-ключ в настройках');
+    else agentSetStatus('');
+  }
+  toast('Настройки агента сохранены');
+}
+
+function agentForgetKey() {
+  settings.agent.apiKey = '';
+  const keyInput = $('#agentApiKey');
+  if (keyInput) keyInput.value = '';
+  try {
+    localStorage.removeItem(LS.agentKey);
+    sessionStorage.removeItem(LS.agentKey);
+  } catch (e) { /* ignore */ }
+  persistAgentSettings();
+  agentRenderBadges();
+  toast('API-ключ агента удалён с устройства');
+}
+
+function agentSetMode(mode) {
+  const next = ['auto', 'fast', 'hydrogen'].includes(mode) ? mode : 'auto';
+  state.agent.mode = next;
+  $$('#agentMode button').forEach((b) => {
+    const on = b.dataset.agentMode === next;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  if (!state.agent.running) {
+    if (next === 'fast') agentSetStatus('Быстрый: локальный поиск без LLM');
+    else if (!state.meta) agentSetStatus('Откройте базу, чтобы агент искал по архиву');
+    else if (!settings.agent.apiKey) agentSetStatus('Укажите API-ключ в настройках');
+    else agentSetStatus('');
+  }
+}
+
+function agentEmptyVisible(on) {
+  const el = $('#agentEmpty');
+  if (el) el.hidden = !on;
+}
+
+function agentResetConversation() {
+  state.agent.runId += 1;
+  if (state.agent.ctrl) {
+    try { state.agent.ctrl.abort(); } catch (e) { /* ignore */ }
+  }
+  state.agent.ctrl = null;
+  state.agent.runner = null;
+  state.agent.running = false;
+  state.agent.stopRequested = false;
+  state.agent.turns = [];
+  state.agent.history = [];
+  state.agent.decisions = [];
+  state.agent.route = '';
+  state.agent.model = '';
+  state.agent.lastFailed = null;
+  state.agent.sessionId = agentNewSessionId();
+  state.agent.sessionReady = false;
+  const feed = $('#agentFeed');
+  if (feed) {
+    [...feed.children].forEach((child) => { if (child.id !== 'agentEmpty') child.remove(); });
+  }
+  agentEmptyVisible(true);
+  agentSetRunning(false);
+  agentRenderBadges();
+  agentSetStatus('');
+}
+
+async function agentNewChat() {
+  if (state.agent.running) {
+    state.agent.stopRequested = true;
+    if (state.agent.ctrl) {
+      try { state.agent.ctrl.abort(); } catch (e) { /* ignore */ }
+    }
+  }
+  agentResetConversation();
+  const sessionId = state.agent.sessionId;
+  try {
+    await call('agent-reset', { sessionId });
+    state.agent.sessionReady = true;
+  } catch (e) { /* следующая попытка сбросит сессию сама */ }
+  const input = $('#agentInput');
+  if (input) { input.value = ''; input.style.height = ''; }
+  if (state.meta) agentSetStatus('');
+  else agentSetStatus('Откройте базу, чтобы агент искал по архиву');
+}
+
+function agentPrepareInput() {
+  const el = $('#agentInput');
+  if (!el) return;
+  el.style.height = 'auto';
+  const h = Math.min(Math.max(el.scrollHeight || 44, 44), 132);
+  el.style.height = h + 'px';
+}
+
+function agentCurrentConfig() {
+  const cfg = settings.agent;
+  const preset = AGENT_PRESETS[cfg.preset] || AGENT_PRESETS.standard;
+  const base = cfg.provider === 'gemini'
+    ? (cfg.base || DEFAULT_GEMINI_BASE)
+    : (cfg.base || '');
+  return {
+    provider: cfg.provider,
+    base,
+    apiKey: cfg.apiKey || '',
+    liteModel: cfg.liteModel || LITE_MODEL,
+    deepModel: cfg.deepModel || DEEP_MODEL,
+    thinkingLevel: cfg.thinkingLevel || 'medium',
+    preset,
+  };
+}
+
+function agentConfigProblem(mode) {
+  if (!state.meta) return 'Сначала откройте базу rag_bundle.enc';
+  if (mode === 'fast') return '';
+  const cfg = settings.agent;
+  if (!cfg.apiKey) return 'Укажите API-ключ агента в настройках';
+  if (cfg.provider === 'openai' && !cfg.base) return 'Укажите Base URL OpenAI-совместимого API';
+  return '';
+}
+
+function agentNextTurnId() {
+  state.agent.turnSeq += 1;
+  return 'a' + state.agent.turnSeq;
+}
+
+function agentScrollTurn(turn) {
+  const feed = $('#agentFeed');
+  if (!feed || !turn || !turn.el) return;
+  const rect = turn.el.getBoundingClientRect();
+  if (rect.bottom > window.innerHeight - 80) {
+    turn.el.scrollIntoView({ block: 'end', behavior: 'smooth' });
+  }
+}
+
+function agentCreateAssistantTurn(userText, opts = {}) {
+  const echo = opts.echo !== false;
+  const turn = {
+    id: agentNextTurnId(),
+    userText,
+    answer: '',
+    sources: [],
+    sourceMap: new Map(),
+    steps: [],
+    stepMap: new Map(),
+    activeStepId: '',
+    route: '',
+    model: '',
+    decisions: [],
+    fallback: null,
+    error: '',
+    stopped: false,
+    result: null,
+    usage: emptyUsage(),
+    elapsed: 0,
+    stepsUsed: 0,
+    maxSteps: 0,
+    mode: opts.mode || state.agent.mode,
+    baseHistory: opts.history || state.agent.history.slice(),
+    startedAt: Date.now(),
+    lastToolRaw: null,
+  };
+  state.agent.turns.push(turn);
+  const feed = $('#agentFeed');
+  if (!feed) return turn;
+  agentEmptyVisible(false);
+  if (echo) {
+    const user = document.createElement('div');
+    user.className = 'agent-msg agent-msg-user';
+    user.textContent = userText;
+    feed.appendChild(user);
+  }
+  const el = document.createElement('article');
+  el.className = 'agent-msg agent-msg-assistant';
+  el.dataset.turn = turn.id;
+  el.innerHTML = `
+    <div class="agent-msg-head">
+      <span class="agent-msg-role">Агент</span>
+      <span class="agent-msg-model" data-role="model">—</span>
+    </div>
+    <div data-role="fallback"></div>
+    <div class="agent-steps" data-role="steps"></div>
+    <div class="agent-answer" data-role="answer" hidden></div>
+    <div data-role="sources"></div>
+    <div class="agent-summary" data-role="summary" hidden></div>
+    <div data-role="status"></div>
+    <div class="agent-actions" data-role="actions" hidden></div>
+  `;
+  feed.appendChild(el);
+  turn.el = el;
+  agentScrollTurn(turn);
+  return turn;
+}
+
+function agentTurnById(id) {
+  return state.agent.turns.find((t) => t.id === id) || null;
+}
+
+function agentEnsureStep(turn, stepId, data = {}) {
+  let step = turn.stepMap.get(stepId);
+  if (step) return step;
+  step = {
+    id: stepId,
+    num: Number(data.step_num) || turn.steps.length + 1,
+    maxSteps: Number(data.max_steps) || 0,
+    model: String(data.model || ''),
+    phase: String(data.phase || 'search'),
+    thinking: String(data.thinking_level || ''),
+    label: '',
+    thoughts: '',
+    tools: [],
+    toolMap: new Map(),
+    meta: {},
+    usage: null,
+    error: '',
+    done: false,
+    active: true,
+    open: true,
+    toolsDirty: false,
+  };
+  turn.steps.push(step);
+  turn.stepMap.set(stepId, step);
+  turn.activeStepId = stepId;
+  for (const other of turn.steps) {
+    if (other !== step) { other.active = false; other.open = false; }
+  }
+  const box = turn.el ? turn.el.querySelector('[data-role="steps"]') : null;
+  if (box) {
+    const el = document.createElement('div');
+    el.className = 'agent-step';
+    el.dataset.step = stepId;
+    el.innerHTML = `
+      <button class="agent-step-head" type="button" data-step-toggle="${escapeHtml(stepId)}">
+        <span class="agent-step-dot"></span>
+        <span class="agent-step-title"></span>
+        <span class="agent-step-num"></span>
+        <span class="agent-step-model"></span>
+        <span class="agent-step-caret" aria-hidden="true">▾</span>
+      </button>
+      <div class="agent-step-body">
+        <div class="agent-step-meta"></div>
+        <div class="agent-thoughts" hidden><b>Размышления</b><span class="agent-thoughts-text"></span></div>
+        <div class="agent-tools"></div>
+        <div class="agent-step-error" hidden></div>
+      </div>
+    `;
+    step.el = el;
+    box.appendChild(el);
+  }
+  for (const other of turn.steps) {
+    if (other !== step && other.el) agentUpdateStep(turn, other);
+  }
+  agentUpdateStep(turn, step);
+  return step;
+}
+
+function agentUpdateStep(turn, step) {
+  const el = step.el;
+  if (!el) return;
+  el.classList.toggle('active', !!step.active && !step.done);
+  el.classList.toggle('done', !!step.done && !step.error);
+  el.classList.toggle('error', !!step.error);
+  el.classList.toggle('open', !!step.open);
+  const title = AGENT_PHASE_TITLES[step.phase] || 'Шаг';
+  const tEl = el.querySelector('.agent-step-title');
+  if (tEl) tEl.textContent = title;
+  const nEl = el.querySelector('.agent-step-num');
+  if (nEl) nEl.textContent = step.maxSteps ? `Шаг ${step.num}/${step.maxSteps}` : `Шаг ${step.num}`;
+  const mEl = el.querySelector('.agent-step-model');
+  if (mEl) mEl.textContent = step.model || '';
+  const metaEl = el.querySelector('.agent-step-meta');
+  if (metaEl) {
+    const bits = [];
+    if (step.label) bits.push(`<span>${escapeHtml(step.label)}</span>`);
+    const m = step.meta || {};
+    if (m.ttfb_ms !== undefined) bits.push(`<span>TTFB ${escapeHtml(agentFormatMs(m.ttfb_ms))}</span>`);
+    if (m.attempts !== undefined) bits.push(`<span>попыток ${Number(m.attempts) || 0}</span>`);
+    if (m.retry_reason) bits.push(`<span class="warn">retry: ${escapeHtml(m.retry_reason)}</span>`);
+    if (m.retry_note) bits.push(`<span class="warn">${escapeHtml(m.retry_note)}</span>`);
+    if (m.llm_ms !== undefined) bits.push(`<span>LLM ${escapeHtml(agentFormatMs(m.llm_ms))}</span>`);
+    if (m.total_step_ms !== undefined) bits.push(`<span>шаг ${escapeHtml(agentFormatMs(m.total_step_ms))}</span>`);
+    const u = step.usage;
+    if (u) bits.push(`<span>↑${Number(u.input) || 0} 💭${Number(u.thoughts) || 0} ↓${Number(u.output) || 0}</span>`);
+    metaEl.innerHTML = bits.join('');
+    metaEl.hidden = !bits.length;
+  }
+  const thEl = el.querySelector('.agent-thoughts');
+  if (thEl) {
+    thEl.hidden = !step.thoughts;
+    const txt = thEl.querySelector('.agent-thoughts-text');
+    if (txt) txt.textContent = step.thoughts;
+  }
+  const errEl = el.querySelector('.agent-step-error');
+  if (errEl) {
+    errEl.hidden = !step.error;
+    errEl.textContent = step.error || '';
+  }
+  if (step.toolsDirty) {
+    step.toolsDirty = false;
+    for (const tool of step.tools) agentUpdateTool(step, tool);
+  }
+}
+
+function agentEnsureTool(step, data) {
+  const id = String(data.id || data.call_id || `${step.id}-t${step.tools.length + 1}`);
+  let tool = step.toolMap.get(id);
+  if (tool) return tool;
+  tool = {
+    id,
+    name: String(data.tool || data.name || 'tool'),
+    summary: String(data.summary || ''),
+    args: data.args && typeof data.args === 'object' ? data.args : {},
+    status: 'running',
+    duration: null,
+    count: null,
+    preview: [],
+    raw: null,
+    note: '',
+    rerank: 0,
+  };
+  step.tools.push(tool);
+  step.toolMap.set(id, tool);
+  const box = step.el ? step.el.querySelector('.agent-tools') : null;
+  if (box) {
+    const item = document.createElement('div');
+    item.className = 'agent-tool-item';
+    item.innerHTML = `
+      <button class="agent-tool-chip running" type="button" data-tool-toggle="${escapeHtml(id)}" aria-expanded="false">
+        <span class="agent-tool-name"></span>
+        <span class="agent-tool-sum"></span>
+        <span class="agent-tool-time"></span>
+        <span class="agent-tool-count"></span>
+      </button>
+      <div class="agent-tool-detail" hidden>
+        <pre></pre>
+        <div class="agent-tool-out"></div>
+      </div>
+    `;
+    tool.el = item;
+    tool.chipEl = item.querySelector('.agent-tool-chip');
+    tool.detailEl = item.querySelector('.agent-tool-detail');
+    tool.preEl = item.querySelector('pre');
+    tool.outEl = item.querySelector('.agent-tool-out');
+    box.appendChild(item);
+  }
+  step.toolsDirty = true;
+  return tool;
+}
+
+function agentUpdateTool(step, tool) {
+  if (!tool || !tool.el) return;
+  const chip = tool.chipEl;
+  const detail = tool.detailEl;
+  chip.classList.toggle('running', tool.status === 'running');
+  chip.classList.toggle('ok', tool.status === 'ok');
+  chip.classList.toggle('error', tool.status === 'error');
+  const nameEl = chip.querySelector('.agent-tool-name');
+  if (nameEl) nameEl.textContent = tool.name;
+  const sumEl = chip.querySelector('.agent-tool-sum');
+  if (sumEl) sumEl.textContent = tool.summary || tool.name;
+  const timeEl = chip.querySelector('.agent-tool-time');
+  if (timeEl) timeEl.textContent = tool.duration !== null && tool.duration !== undefined
+    ? agentFormatMs(tool.duration) : '…';
+  const countEl = chip.querySelector('.agent-tool-count');
+  if (countEl) countEl.textContent = tool.count ? `${tool.count} эл.` : '';
+  detail.hidden = tool.open !== true;
+  chip.setAttribute('aria-expanded', tool.open === true ? 'true' : 'false');
+  if (tool.preEl) {
+    let payload = { args: tool.args };
+    if (tool.raw) payload = { args: tool.args, result: tool.raw };
+    else if (tool.preview && tool.preview.length) payload = { args: tool.args, preview: tool.preview };
+    let json = '';
+    try { json = JSON.stringify(payload, null, 2); } catch (e) { json = String(payload); }
+    if (json.length > 6000) json = json.slice(0, 6000) + '\n…';
+    tool.preEl.textContent = json;
+  }
+  if (tool.outEl) {
+    let out = '';
+    if (tool.preview && tool.preview.length) {
+      out += '<b>Выдача</b><ul>' + tool.preview.map((x) => `<li>${escapeHtml(x)}</li>`).join('') + '</ul>';
+    }
+    if (tool.raw && tool.raw.error) out += `<div>Ошибка: ${escapeHtml(tool.raw.error)}</div>`;
+    if (tool.raw && tool.raw.note) out += `<div>${escapeHtml(tool.raw.note)}</div>`;
+    if (tool.rerank) out += `<div>Decision 1 rerank: ${escapeHtml(agentFormatMs(tool.rerank))}</div>`;
+    if (tool.note) out += `<div>${escapeHtml(tool.note)}</div>`;
+    tool.outEl.innerHTML = out || '<span class="hint small">Нет данных выдачи</span>';
+  }
+}
+
+function agentActiveStep(turn) {
+  let step = turn.stepMap.get(turn.activeStepId);
+  if (!step && turn.steps.length) step = turn.steps[turn.steps.length - 1];
+  return step || null;
+}
+
+function agentAnswerHtml(turn) {
+  const text = String(turn.answer || '');
+  if (!text) return '';
+  const marked = text.replace(/\[(S\d+)\]/g, (m, ref) => `\u0001${ref}\u0001`);
+  let html = renderMarkdown(marked, '');
+  html = html.replace(/\u0001(S\d+)\u0001/g, (m, ref) => {
+    const src = turn.sourceMap.get(ref);
+    if (!src) return `<span class="cite-ref missing">[${escapeHtml(ref)}]</span>`;
+    const doc = Number.isInteger(Number(src.doc)) && src.doc !== undefined && src.doc !== null && src.doc !== ''
+      ? String(Number(src.doc)) : '';
+    const ci = Array.isArray(src.matched_ci) && src.matched_ci.length ? String(Number(src.matched_ci[0]) || 0) : '';
+    return `<button type="button" class="cite-ref" data-agent-cite="${escapeHtml(ref)}" data-doc="${escapeHtml(doc)}" data-ci="${escapeHtml(ci)}" aria-label="Источник ${escapeHtml(ref)}">[${escapeHtml(ref)}]</button>`;
+  });
+  return html;
+}
+
+function agentUpdateAnswer(turn) {
+  const el = turn.el ? turn.el.querySelector('[data-role="answer"]') : null;
+  if (!el) return;
+  const text = String(turn.answer || '');
+  el.hidden = !text;
+  el.innerHTML = text ? agentAnswerHtml(turn) : '';
+}
+
+function agentSourceChips(src) {
+  const parts = [];
+  const acc = src.account || src.acc || '';
+  if (acc) parts.push(accBadge(acc));
+  const rawDate = String(src.date || '');
+  if (rawDate) {
+    const date = formatDayShort(rawDate) || rawDate;
+    parts.push(`<span class="date">${escapeHtml(date)}</span>`);
+  }
+  if (Array.isArray(src.matched_chunks) && src.matched_chunks.length) {
+    parts.push(`<span>фрагм.: ${src.matched_chunks.slice(0, 3).map((n) => Number(n)).join(', ')}</span>`);
+  }
+  return parts.join('');
+}
+
+function agentSourceAttrs(src) {
+  const doc = src && src.doc !== undefined && src.doc !== null && Number.isInteger(Number(src.doc))
+    ? String(Number(src.doc)) : '';
+  const ci = src && Array.isArray(src.matched_ci) && src.matched_ci.length
+    ? String(Number(src.matched_ci[0]) || 0) : '';
+  return `data-doc="${escapeHtml(doc)}" data-ci="${escapeHtml(ci)}"`;
+}
+
+function agentUpdateSources(turn) {
+  const box = turn.el ? turn.el.querySelector('[data-role="sources"]') : null;
+  if (!box) return;
+  const sources = Array.isArray(turn.sources) ? turn.sources : [];
+  turn.sourceMap = new Map(sources.filter((s) => s && s.ref).map((s) => [String(s.ref), s]));
+  if (!sources.length) {
+    box.innerHTML = '';
+    agentUpdateAnswer(turn);
+    return;
+  }
+  const rows = sources.map((src) => {
+    const ref = String(src.ref || '');
+    return `<button class="agent-source" type="button" data-agent-source="${escapeHtml(ref)}" ${agentSourceAttrs(src)}>
+      <span class="agent-ref">[${escapeHtml(ref)}]</span>
+      <span class="agent-source-main">
+        <span class="agent-source-title">${escapeHtml(src.title || 'Без названия')}</span>
+        <span class="agent-source-meta">${agentSourceChips(src)}</span>
+      </span>
+      <span class="agent-source-arrow" aria-hidden="true">›</span>
+    </button>`;
+  }).join('');
+  box.innerHTML = `<div class="agent-sources-block"><div class="agent-sources-title">Источники</div><div class="agent-sources">${rows}</div></div>`;
+  agentUpdateAnswer(turn);
+}
+
+function agentUpdateFallback(turn) {
+  const slot = turn.el ? turn.el.querySelector('[data-role="fallback"]') : null;
+  if (!slot) return;
+  if (!turn.fallback) { slot.innerHTML = ''; return; }
+  const f = turn.fallback || {};
+  slot.innerHTML = `<div class="agent-fallback">Fallback: ${escapeHtml(f.from || '—')} → ${escapeHtml(f.to || '—')}${f.reason ? ' · ' + escapeHtml(f.reason) : ''}</div>`;
+}
+
+function agentUpdateSummary(turn) {
+  const el = turn.el ? turn.el.querySelector('[data-role="summary"]') : null;
+  if (!el) return;
+  const parts = [];
+  const elapsed = turn.elapsed || (turn.startedAt ? Date.now() - turn.startedAt : 0);
+  if (elapsed) parts.push(agentFormatMs(elapsed));
+  const steps = Number(turn.stepsUsed) || turn.steps.length;
+  if (steps) parts.push(`шагов ${steps}`);
+  const u = turn.usage || {};
+  if (u.input || u.thoughts || u.output || u.total) {
+    parts.push(`токены ↑${Number(u.input) || 0} 💭${Number(u.thoughts) || 0} ↓${Number(u.output) || 0}`);
+  }
+  if (turn.sources && turn.sources.length) parts.push(`источники ${turn.sources.length}`);
+  el.textContent = parts.join(' · ');
+  el.hidden = !parts.length;
+}
+
+function agentTurnResult(turn) {
+  if (turn.result) return turn.result;
+  const telemetry = turn.steps.map((step) => ({
+    step_id: step.id,
+    step_num: step.num,
+    model: step.model,
+    phase: step.phase,
+    thinking_level: step.thinking,
+    llm_ms: step.meta?.llm_ms,
+    total_step_ms: step.meta?.total_step_ms,
+    ttfb_ms: step.meta?.ttfb_ms,
+    attempts: step.meta?.attempts,
+    retry_reason: step.meta?.retry_reason,
+    usage: step.usage || emptyUsage(),
+    thoughts: step.thoughts || '',
+    error: step.error || '',
+    tools: step.tools.map((t) => ({
+      tool: t.name,
+      name: t.name,
+      summary: t.summary,
+      ok: t.status !== 'error',
+      duration_ms: t.duration,
+      rerank_ms: t.rerank,
+      items_count: t.count,
+      args: t.args,
+    })),
+  }));
+  return {
+    answer: turn.answer,
+    text: turn.answer,
+    route: turn.route,
+    model: turn.model,
+    provider: settings.agent.provider,
+    fallback: !!turn.fallback,
+    elapsed_ms: turn.elapsed || (turn.startedAt ? Date.now() - turn.startedAt : 0),
+    usage: turn.usage || emptyUsage(),
+    usage_by_model: {},
+    models: turn.model ? [turn.model] : [],
+    steps: turn.steps.map((s) => ({ tool: s.phase, summary: s.label || (AGENT_PHASE_TITLES[s.phase] || 'шаг'), ok: !s.error })),
+    steps_used: turn.stepsUsed || turn.steps.length,
+    max_steps: turn.maxSteps,
+    decisions: turn.decisions || [],
+    telemetry,
+    sources: turn.sources || [],
+    sources_dropped: [],
+    error: turn.error || '',
+  };
+}
+
+function agentUpdateActions(turn) {
+  const el = turn.el ? turn.el.querySelector('[data-role="actions"]') : null;
+  if (!el) return;
+  const done = !!(turn.result || turn.error || turn.stopped);
+  if (!done) { el.hidden = true; el.innerHTML = ''; return; }
+  const bits = [
+    `<button class="mini-btn" type="button" data-agent-action="trace" data-turn="${escapeHtml(turn.id)}">Копировать trace</button>`,
+    `<button class="mini-btn" type="button" data-agent-action="export" data-turn="${escapeHtml(turn.id)}">Экспорт .md</button>`,
+  ];
+  if (turn.error || turn.stopped) {
+    bits.push(`<button class="mini-btn" type="button" data-agent-action="retry" data-turn="${escapeHtml(turn.id)}">Повторить</button>`);
+  }
+  el.innerHTML = bits.join('');
+  el.hidden = false;
+}
+
+function agentDownloadMarkdown(filename, text) {
+  const blob = new Blob([String(text || '')], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ } }, 1500);
+}
+
+function agentSafeStamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+function agentOpenSource(turn, ref, docAttr, ciAttr) {
+  let src = null;
+  if (turn && turn.sourceMap) src = turn.sourceMap.get(String(ref));
+  let doc = src && src.doc !== undefined && src.doc !== null && Number.isInteger(Number(src.doc))
+    ? Number(src.doc) : NaN;
+  if (!Number.isInteger(doc) && docAttr !== '' && Number.isFinite(Number(docAttr))) doc = Number(docAttr);
+  if (!Number.isInteger(doc) && state.meta) {
+    const title = String(src?.title || '').trim();
+    const acc = String(src?.account || src?.acc || '');
+    if (title) {
+      const idx = state.meta.docs.findIndex((d) => String(d.title || '').trim() === title && (!acc || d.acc === acc));
+      if (idx >= 0) doc = idx;
+    }
+  }
+  if (!Number.isInteger(doc) || !state.meta || !state.meta.docs[doc]) {
+    toast('Диалог не найден в базе');
+    return;
+  }
+  let ci = null;
+  if (src && Array.isArray(src.matched_ci) && src.matched_ci.length) {
+    ci = Number(src.matched_ci[0]);
+  } else if (ciAttr !== '' && ciAttr !== undefined && Number.isFinite(Number(ciAttr))) {
+    ci = Number(ciAttr);
+  }
+  openReader(doc, Number.isFinite(ci) ? ci : null, turn?.userText || '');
+}
+
+function agentOnEvent(turn, payload) {
+  if (!payload || !payload.type) return;
+  switch (payload.type) {
+    case 'route': {
+      turn.route = String(payload.mode || '');
+      if (payload.model) turn.model = String(payload.model);
+      state.agent.route = turn.route;
+      if (turn.model) state.agent.model = turn.model;
+      agentRenderBadges();
+      const modelEl = turn.el?.querySelector('[data-role="model"]');
+      if (modelEl) modelEl.textContent = turn.model || '—';
+      agentSetStatus(`Маршрут: ${turn.route || '—'}${payload.reason ? ' · ' + payload.reason : ''}`);
+      break;
+    }
+    case 'decision': {
+      turn.decisions.push(payload);
+      state.agent.decisions = turn.decisions.slice();
+      agentRenderBadges();
+      break;
+    }
+    case 'step_start': {
+      const step = agentEnsureStep(turn, payload.step_id || `s${turn.steps.length + 1}`, payload);
+      if (payload.model) {
+        step.model = String(payload.model);
+        turn.model = step.model;
+        state.agent.model = turn.model;
+      }
+      const modelEl = turn.el?.querySelector('[data-role="model"]');
+      if (modelEl) modelEl.textContent = turn.model || '—';
+      agentRenderBadges();
+      agentSetStatus(`Шаг ${step.num}${step.maxSteps ? '/' + step.maxSteps : ''} · ${step.model || '—'}`);
+      break;
+    }
+    case 'step': {
+      const step = agentActiveStep(turn) || agentEnsureStep(turn, 'instant', {
+        step_num: 1, max_steps: 0, phase: 'instant', model: turn.model || 'local-hybrid',
+      });
+      if (payload.phase) step.phase = String(payload.phase);
+      if (payload.label) step.label = String(payload.label);
+      agentUpdateStep(turn, step);
+      break;
+    }
+    case 'thought_delta': {
+      const step = turn.stepMap.get(payload.step_id) || agentActiveStep(turn);
+      if (!step) break;
+      step.thoughts += String(payload.text || '');
+      agentUpdateStep(turn, step);
+      break;
+    }
+    case 'answer_delta': {
+      turn.answer += String(payload.text || '');
+      agentUpdateAnswer(turn);
+      agentSetStatus('Формирую ответ…');
+      break;
+    }
+    case 'answer_discard': {
+      turn.answer = '';
+      agentUpdateAnswer(turn);
+      break;
+    }
+    case 'answer': {
+      turn.answer = String(payload.text || '');
+      agentUpdateAnswer(turn);
+      break;
+    }
+    case 'tool_call': {
+      const step = agentActiveStep(turn) || agentEnsureStep(turn, 'instant', {
+        step_num: 1, max_steps: 0, phase: 'instant', model: turn.model || 'local-hybrid',
+      });
+      const callId = payload.call_id || `${step.id}-t${step.tools.length + 1}`;
+      const tool = agentEnsureTool(step, { ...payload, id: callId });
+      if (tool.name === 'read_dialog' || tool.name === 'search_in_dialog') step.phase = 'read';
+      step.toolsDirty = true;
+      agentUpdateStep(turn, step);
+      agentSetStatus(`Инструмент: ${tool.name}…`);
+      break;
+    }
+    case 'tool_result': {
+      const step = agentActiveStep(turn);
+      if (!step) break;
+      const callId = payload.call_id || `${step.id}-t${step.tools.length}`;
+      const tool = agentEnsureTool(step, { id: callId, tool: payload.tool, summary: payload.summary });
+      tool.status = payload.ok ? 'ok' : 'error';
+      tool.duration = Number(payload.duration_ms) || 0;
+      tool.count = Number(payload.items_count) || 0;
+      tool.preview = Array.isArray(payload.items_preview) ? payload.items_preview : [];
+      tool.rerank = Number(payload.rerank_ms) || 0;
+      if (turn.lastToolRaw) {
+        tool.raw = turn.lastToolRaw;
+        turn.lastToolRaw = null;
+      }
+      if (tool.name === 'read_dialog' || tool.name === 'search_in_dialog') step.phase = 'read';
+      step.toolsDirty = true;
+      agentUpdateStep(turn, step);
+      break;
+    }
+    case 'sources': {
+      turn.sources = Array.isArray(payload.items) ? payload.items : [];
+      agentUpdateSources(turn);
+      agentUpdateSummary(turn);
+      if (turn.route === 'instant') {
+        const step = agentActiveStep(turn);
+        if (step) {
+          step.done = true;
+          step.active = false;
+          if (!step.label) step.label = `Найдено диалогов: ${turn.sources.length}`;
+          agentUpdateStep(turn, step);
+        }
+      }
+      break;
+    }
+    case 'fallback': {
+      turn.fallback = payload;
+      if (payload.to) {
+        turn.model = String(payload.to);
+        state.agent.model = turn.model;
+      }
+      agentUpdateFallback(turn);
+      agentRenderBadges();
+      break;
+    }
+    case 'retry': {
+      const step = agentActiveStep(turn);
+      if (step) {
+        step.meta.retry_note = String(payload.message || payload.reason || '');
+        agentUpdateStep(turn, step);
+      }
+      agentSetStatus(String(payload.message || `Повтор запроса…`));
+      break;
+    }
+    case 'step_done': {
+      const step = turn.stepMap.get(payload.step_id) || agentEnsureStep(turn, payload.step_id || `s${turn.steps.length + 1}`, payload);
+      if (payload.phase) step.phase = String(payload.phase);
+      step.meta = {
+        ttfb_ms: payload.ttfb_ms,
+        attempts: payload.attempts,
+        retry_reason: payload.retry_reason,
+        llm_ms: payload.llm_ms,
+        total_step_ms: payload.total_step_ms,
+      };
+      if (payload.usage) step.usage = payload.usage;
+      step.done = true;
+      step.active = false;
+      if (payload.ok === false) step.error = String(payload.error || 'Ошибка шага');
+      agentUpdateStep(turn, step);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+function agentApplyResult(turn, result) {
+  turn.result = result;
+  turn.route = String(result.route || turn.route || '');
+  if (result.model) turn.model = String(result.model);
+  turn.usage = result.usage || emptyUsage();
+  turn.elapsed = Number(result.elapsed_ms) || (Date.now() - turn.startedAt);
+  turn.stepsUsed = result.steps_used !== undefined ? Number(result.steps_used) : turn.steps.length;
+  turn.maxSteps = Number(result.max_steps) || 0;
+  if (Array.isArray(result.decisions)) turn.decisions = result.decisions.slice();
+  if (result.fallback && !turn.fallback) {
+    turn.fallback = { from: '', to: turn.model || '', reason: 'использован резервный маршрут' };
+  }
+  let answer = String(result.answer ?? result.text ?? '').trim();
+  if (!answer && (turn.route === 'instant' || result.provider === 'local')) {
+    const count = Array.isArray(result.sources) ? result.sources.length : 0;
+    answer = `Найдено диалогов: ${count}.` + (result.note ? ' ' + result.note : '');
+  }
+  if (answer) turn.answer = answer;
+  if (Array.isArray(result.sources)) turn.sources = result.sources;
+  for (let i = 0; i < turn.steps.length; i++) {
+    const step = turn.steps[i];
+    step.done = true;
+    step.active = false;
+    if (i < turn.steps.length - 1) step.open = false;
+    agentUpdateStep(turn, step);
+  }
+  const statusSlot = turn.el?.querySelector('[data-role="status"]');
+  if (statusSlot) statusSlot.innerHTML = '';
+  agentUpdateFallback(turn);
+  agentUpdateAnswer(turn);
+  agentUpdateSources(turn);
+  agentUpdateSummary(turn);
+  agentUpdateActions(turn);
+  const modelEl = turn.el?.querySelector('[data-role="model"]');
+  if (modelEl) modelEl.textContent = turn.model || '—';
+  if (Array.isArray(result.history)) state.agent.history = result.history;
+  state.agent.model = turn.model || state.agent.model;
+  state.agent.route = turn.route || state.agent.route;
+  state.agent.decisions = turn.decisions.slice();
+  agentRenderBadges();
+}
+
+function agentFailTurn(turn, err, stopped) {
+  const message = String(err?.message || err || 'Неизвестная ошибка').slice(0, 400);
+  turn.stopped = !!stopped;
+  turn.error = stopped ? '' : message;
+  turn.elapsed = Date.now() - turn.startedAt;
+  turn.stepsUsed = turn.stepsUsed || turn.steps.length;
+  const step = agentActiveStep(turn);
+  if (step) {
+    step.done = true;
+    step.active = false;
+    if (!stopped) step.error = message;
+    agentUpdateStep(turn, step);
+  }
+  const slot = turn.el?.querySelector('[data-role="status"]');
+  if (slot) {
+    if (stopped) {
+      slot.innerHTML = '<div class="agent-stopped">Остановлено. Шаги сохранены — можно повторить запрос.</div>';
+    } else {
+      slot.innerHTML = `<div class="agent-error"><b>Ошибка</b>${escapeHtml(message)}</div>`;
+    }
+  }
+  agentUpdateSummary(turn);
+  agentUpdateActions(turn);
+  agentSetStatus(stopped ? 'Остановлено' : 'Ошибка');
+}
+
+function agentMakeRunner(runId, turn, contract) {
+  const cfg = agentCurrentConfig();
+  const runner = new AgentRunner({
+    sessionId: state.agent.sessionId,
+    provider: cfg.provider,
+    baseUrl: cfg.base,
+    apiKey: cfg.apiKey,
+    liteModel: cfg.liteModel,
+    deepModel: cfg.deepModel,
+    model: cfg.liteModel,
+    contract: contract || undefined,
+    backend: settings.backend,
+    agentCfg: {
+      decision: !!settings.agent.decision,
+      auto_fallback: !!settings.agent.autoFallback,
+      deep_strategy: settings.agent.strategy === 'full' ? 'full' : 'handoff',
+      max_steps: cfg.preset.max_steps,
+      thinking_level: cfg.thinkingLevel,
+      lite_thinking_level: cfg.thinkingLevel,
+    },
+    limits: {
+      max_steps: cfg.preset.max_steps,
+      max_searches: cfg.preset.max_searches,
+      max_reads: cfg.preset.max_reads,
+    },
+    emit: (payload) => {
+      if (state.agent.runId !== runId) return;
+      agentOnEvent(turn, payload);
+    },
+    reset: async (account, sessionId) => {
+      await call('agent-reset', { sessionId, account: account || 'all' });
+      state.agent.sessionReady = true;
+    },
+    callTool: async (name, args, ctx) => {
+      try {
+        const msg = await call('tool', {
+          name,
+          args: args || {},
+          sessionId: ctx.sessionId,
+          cancelToken: ctx.cancelToken,
+          step: ctx.step,
+          maxSteps: ctx.maxSteps,
+          backend: ctx.backend || settings.backend,
+        });
+        const result = msg && typeof msg === 'object' && 'result' in msg ? msg.result : msg;
+        turn.lastToolRaw = result;
+        return result;
+      } catch (e) {
+        turn.lastToolRaw = { error: e?.message || String(e) };
+        throw e;
+      }
+    },
+    cancel: async (token, sessionId) => {
+      await call('agent-cancel', { token, sessionId });
+    },
+    getSources: async (sessionId) => {
+      const res = await call('agent-sources', { sessionId });
+      return Array.isArray(res.items) ? res.items : [];
+    },
+  });
+  if (state.agent.sessionReady) runner._sessionInitialized = true;
+  return runner;
+}
+
+async function agentStartTurn(turn, text, opts = {}) {
+  if (!state.meta) { agentFailTurn(turn, new Error('База не загружена'), false); return; }
+  const problem = agentConfigProblem(turn.mode);
+  if (problem) {
+    agentFailTurn(turn, new Error(problem), false);
+    agentOpenSettings();
+    return;
+  }
+  const contract = await agentEnsureContract();
+  if (turn.mode !== 'fast' && (!contract || !Array.isArray(contract.tools) || !contract.tools.length)) {
+    agentFailTurn(turn, new Error('Не удалось загрузить контракт инструментов agent_tools.json'), false);
+    return;
+  }
+  const runId = ++state.agent.runId;
+  const ctrl = new AbortController();
+  state.agent.ctrl = ctrl;
+  state.agent.stopRequested = false;
+  turn.startedAt = Date.now();
+  agentSetRunning(true);
+  agentSetStatus('Думаю…');
+  const runner = agentMakeRunner(runId, turn, contract);
+  if (opts.resume && state.agent.lastFailed) {
+    const partial = state.agent.lastFailed.partial || state.agent.lastFailed.runner?.lastPartial || null;
+    if (partial) runner.lastPartial = partial;
+  }
+  state.agent.runner = runner;
+  try {
+    const result = await runner.chat(turn.baseHistory, text, {
+      mode: turn.mode,
+      signal: ctrl.signal,
+      resume: !!opts.resume,
+      account: 'all',
+    });
+    if (state.agent.runId !== runId) return;
+    agentApplyResult(turn, result);
+    state.agent.lastFailed = null;
+    agentSetStatus(`Готово · ${agentFormatMs(turn.elapsed)}`);
+  } catch (err) {
+    if (state.agent.runId !== runId) return;
+    const stopped = state.agent.stopRequested || err instanceof LLMCancelled || err?.name === 'AbortError';
+    agentFailTurn(turn, err, stopped);
+    if (!stopped) {
+      state.agent.lastFailed = {
+        turnId: turn.id,
+        text,
+        mode: turn.mode,
+        history: turn.baseHistory.slice(),
+        runner,
+        partial: err?.partial || runner.lastPartial || null,
+      };
+    }
+  } finally {
+    if (state.agent.runId === runId) {
+      agentSetRunning(false);
+      state.agent.ctrl = null;
+      state.agent.stopRequested = false;
+      agentUpdateActions(turn);
+      agentRenderBadges();
+    }
+  }
+}
+
+async function agentSend(textArg) {
+  const input = $('#agentInput');
+  const text = String(textArg !== undefined ? textArg : (input ? input.value : '')).trim();
+  if (!text) return;
+  if (state.agent.running) { toast('Агент ещё отвечает — дождитесь ответа или остановите'); return; }
+  const mode = state.agent.mode;
+  const problem = agentConfigProblem(mode);
+  if (problem) {
+    toast(problem, 3400);
+    if (state.meta && mode !== 'fast') agentOpenSettings();
+    return;
+  }
+  if (input) { input.value = ''; input.style.height = ''; }
+  state.agent.lastFailed = null;
+  const turn = agentCreateAssistantTurn(text, { mode });
+  await agentStartTurn(turn, text, { resume: false });
+}
+
+function agentStop() {
+  if (!state.agent.running) return;
+  state.agent.stopRequested = true;
+  if (state.agent.ctrl) {
+    try { state.agent.ctrl.abort(); } catch (e) { /* ignore */ }
+  }
+  agentSetStatus('Останавливаю…');
+}
+
+async function agentRetry(turnId) {
+  if (state.agent.running) { toast('Агент ещё отвечает'); return; }
+  const failed = state.agent.lastFailed;
+  if (!failed || (turnId && failed.turnId !== turnId)) { toast('Нет запроса для повтора'); return; }
+  const problem = agentConfigProblem(failed.mode);
+  if (problem) { toast(problem, 3400); return; }
+  const turn = agentCreateAssistantTurn(failed.text, {
+    echo: false,
+    mode: failed.mode,
+    history: failed.history.slice(),
+  });
+  await agentStartTurn(turn, failed.text, { resume: true });
+}
+
+function agentHandleAction(action, turn) {
+  if (!turn) return;
+  if (action === 'retry') { agentRetry(turn.id); return; }
+  if (action === 'trace') {
+    const trace = buildTrace(agentTurnResult(turn));
+    copyText(trace).then((ok) => toast(ok ? 'Trace скопирован' : 'Не удалось скопировать trace'));
+    return;
+  }
+  if (action === 'export') {
+    const md = exportAgentMarkdown(agentTurnResult(turn), { title: 'Ответ агента' });
+    agentDownloadMarkdown(`agent-${agentSafeStamp()}.md`, md);
+    toast('Экспорт .md готов');
+  }
+}
+
+/* ---------- Синхронизация и обновления (Этап 4) ---------- */
+
+function loadSyncUrl() {
+  try { return localStorage.getItem(LS.syncUrl) || ''; } catch (e) { return ''; }
+}
+
+function loadSyncOnOpen() {
+  try { return localStorage.getItem(LS.syncOnOpen) === '1'; } catch (e) { return false; }
+}
+
+function loadSyncSeen() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LS.syncSeen) || '{}');
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch (e) { return {}; }
+}
+
+function persistSyncSeen() {
+  try { localStorage.setItem(LS.syncSeen, JSON.stringify(state.sync.seen || {})); } catch (e) { /* ignore */ }
+}
+
+function syncNormalizeUrl(raw) {
+  let text = String(raw || '').trim();
+  if (!text) return '';
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = 'http://' + text;
+  return text;
+}
+
+function syncResolve(raw) {
+  const normalized = syncNormalizeUrl(raw);
+  if (!normalized) return null;
+  let u;
+  try { u = new URL(normalized); } catch (e) { return null; }
+  if (!/^https?:$/.test(u.protocol)) return null;
+  const path = u.pathname || '/';
+  let kind = 'folder';
+  let manifestUrl = '';
+  let downloadUrl = '';
+  if (/\.enc$/i.test(path)) {
+    kind = 'file';
+    downloadUrl = u.toString();
+    const m = new URL(u.toString());
+    m.pathname = path + '.meta.json';
+    manifestUrl = m.toString();
+  } else if (/\/share\/meta\/?$/i.test(path)) {
+    kind = 'manifest';
+    manifestUrl = u.toString();
+    const d = new URL(u.toString());
+    d.pathname = path.replace(/\/share\/meta\/?$/i, '/share/rag_bundle.enc');
+    downloadUrl = d.toString();
+  } else if (/\.meta\.json$/i.test(path)) {
+    kind = 'manifest-file';
+    manifestUrl = u.toString();
+    const d = new URL(u.toString());
+    d.pathname = path.replace(/\.meta\.json$/i, '');
+    downloadUrl = d.toString();
+  } else {
+    const base = u.toString().endsWith('/') ? u.toString() : `${u.toString()}/`;
+    manifestUrl = `${base}rag_bundle.enc.meta.json`;
+    downloadUrl = `${base}rag_bundle.enc`;
+  }
+  return { input: u.toString(), kind, manifestUrl, downloadUrl };
+}
+
+function baseSummary(meta) {
+  if (!meta) return 'нет базы';
+  const docs = Number(meta.stats?.docs ?? (Array.isArray(meta.docs) ? meta.docs.length : 0)) || 0;
+  const built = meta.built_at ? (formatDay(meta.built_at) || String(meta.built_at)) : 'дата неизвестна';
+  return `${built} · ${docs.toLocaleString('ru-RU')} диалогов`;
+}
+
+function manifestSummary(m, fallbackSize = 0) {
+  const size = Number(m?.size || fallbackSize || 0);
+  const mb = size ? ` · ${(size / 1024 / 1024).toFixed(1)} MB` : '';
+  if (!m || !m.built_at) {
+    return `файл${mb || ' без метаданных'}`;
+  }
+  const built = formatDay(m.built_at) || String(m.built_at);
+  const docs = Number(m.docs || 0).toLocaleString('ru-RU');
+  return `${built} · ${docs} диалогов${mb}`;
+}
+
+function syncManifestIsNewer(manifest, info) {
+  const cur = state.meta || {};
+  const seen = state.sync.seen || {};
+  const newBuilt = String(manifest?.built_at || '');
+  const curBuilt = String(cur.built_at || '');
+  if (newBuilt && curBuilt) {
+    const a = Date.parse(curBuilt);
+    const b = Date.parse(newBuilt);
+    if (Number.isFinite(a) && Number.isFinite(b) && b > a) return true;
+  } else if (newBuilt && !curBuilt) {
+    return true;
+  }
+  const sha = String(manifest?.sha256 || '');
+  if (sha && seen.sha256 && sha !== seen.sha256) return true;
+  const size = Number(manifest?.size || 0);
+  if (size && Number(seen.size || 0) && size !== Number(seen.size)) return true;
+  if (info && info.kind === 'file') {
+    const etag = String(manifest?.etag || '');
+    if (etag && seen.etag && etag !== seen.etag) return true;
+    if (size && !Number(seen.size || 0)) return true;
+  }
+  return false;
+}
+
+async function syncFetchManifest(info) {
+  const res = await fetch(info.manifestUrl, { cache: 'no-store', headers: { Accept: 'application/json' } });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  if (!data || typeof data.size !== 'number') throw new Error('Некорректный манифест бандла');
+  return data;
+}
+
+async function syncFetchDirectInfo(info) {
+  let res;
+  try {
+    res = await fetch(info.downloadUrl, { method: 'HEAD', cache: 'no-store' });
+  } catch (e) {
+    res = await fetch(info.downloadUrl, { cache: 'no-store' });
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (res.body) {
+    try { await res.body.cancel(); } catch (e) { /* ignore */ }
+  }
+  const size = Number(res.headers.get('content-length')) || 0;
+  const etag = res.headers.get('etag') || '';
+  return { size, etag, sha256: '', built_at: '', docs: 0, direct: true };
+}
+
+function syncFetchFailure(raw, err, protocol = location.protocol) {
+  const target = syncNormalizeUrl(raw);
+  const httpsPage = protocol === 'https:';
+  const httpTarget = /^http:\/\//i.test(target);
+  const message = String(err?.message || err || '').trim();
+  const networkish = /Failed to fetch|NetworkError|Load failed|TypeError|Network request failed|ERR_/i.test(message);
+  if (httpsPage && httpTarget) {
+    return {
+      mixed: true,
+      network: true,
+      text: 'Страница открыта по HTTPS, а Sync URL использует HTTP — браузер блокирует запрос (Mixed Content). Скачайте бандл по прямой ссылке и откройте его ниже через «Обновить из файла».',
+    };
+  }
+  if (networkish) {
+    return {
+      mixed: false,
+      network: true,
+      text: 'Не удалось связаться с адресом синхронизации (сеть или CORS). Проверьте, что компьютер и телефон в одной Wi-Fi-сети и раздача запущена. Можно скачать файл по прямой ссылке.',
+    };
+  }
+  return { mixed: false, network: false, text: `Не удалось проверить обновление: ${message || 'неизвестная ошибка'}` };
+}
+
+function setSyncStatus(text) {
+  state.sync.status = text || '';
+  renderSyncPanel();
+}
+
+function setUpdateError(text) {
+  const el = $('#updateError');
+  if (!el) return;
+  el.textContent = text || '';
+  el.hidden = !text;
+}
+
+function renderSyncPanel() {
+  const urlInput = $('#syncUrl');
+  if (urlInput && document.activeElement !== urlInput) urlInput.value = state.sync.url || '';
+  const onOpen = $('#syncOnOpen');
+  if (onOpen) onOpen.checked = !!state.sync.checkOnOpen;
+  const statusEl = $('#syncStatus');
+  if (statusEl) {
+    statusEl.textContent = state.sync.status
+      || (state.sync.url ? 'Нажмите «Проверить обновление»' : 'Sync URL не задан');
+  }
+  const pill = $('#syncPill');
+  if (pill) {
+    let label = '—';
+    let color = '';
+    if (state.sync.busy) { label = 'проверка…'; }
+    else if (state.sync.update) { label = 'есть обновление'; color = 'var(--ok)'; }
+    else if (state.sync.fallback) { label = 'Mixed Content'; color = 'var(--danger)'; }
+    else if (state.sync.error) { label = 'ошибка'; color = 'var(--danger)'; }
+    else if (state.sync.url) { label = 'готово'; color = 'var(--ok)'; }
+    pill.textContent = label;
+    pill.style.color = color;
+  }
+  const banner = $('#updateBanner');
+  if (banner) {
+    banner.hidden = !state.sync.update;
+    if (state.sync.update) {
+      const m = state.sync.update.manifest || {};
+      const cmp = $('#updateCompare');
+      if (cmp) {
+        cmp.textContent = `Сейчас: ${baseSummary(state.meta)} → Новая база: ${manifestSummary(m)}`;
+      }
+    }
+  }
+  const fallback = $('#syncFallback');
+  if (fallback) {
+    fallback.hidden = !state.sync.fallback;
+    const txt = $('#syncFallbackText');
+    if (txt) txt.textContent = state.sync.fallback || '';
+    const link = $('#syncFallbackLink');
+    if (link) {
+      const target = state.sync.fallbackUrl || '';
+      link.hidden = !target;
+      if (target) link.href = target;
+    }
+  }
+}
+
+function syncPersistUrlFromInput() {
+  const input = $('#syncUrl');
+  const onOpen = $('#syncOnOpen');
+  const normalized = syncNormalizeUrl(input ? input.value : state.sync.url);
+  state.sync.url = normalized;
+  if (onOpen) state.sync.checkOnOpen = !!onOpen.checked;
+  try {
+    if (normalized) localStorage.setItem(LS.syncUrl, normalized);
+    else localStorage.removeItem(LS.syncUrl);
+    localStorage.setItem(LS.syncOnOpen, state.sync.checkOnOpen ? '1' : '0');
+  } catch (e) { /* ignore */ }
+  if (input && normalized) input.value = normalized;
+}
+
+function syncSaveConfig() {
+  syncPersistUrlFromInput();
+  state.sync.update = null;
+  state.sync.fallback = '';
+  state.sync.fallbackUrl = '';
+  state.sync.error = '';
+  state.sync.status = state.sync.url ? 'Адрес сохранён' : 'Sync URL не задан';
+  renderSyncPanel();
+  toast(state.sync.url ? 'Sync URL сохранён' : 'Sync URL очищен');
+}
+
+async function syncCheckUpdate(opts = {}) {
+  if (state.sync.busy) return;
+  const input = $('#syncUrl');
+  if (input && String(input.value || '').trim() !== String(state.sync.url || '')) {
+    syncPersistUrlFromInput();
+  }
+  const raw = state.sync.url || (input ? input.value : '');
+  const info = syncResolve(raw);
+  state.sync.error = '';
+  state.sync.fallback = '';
+  state.sync.fallbackUrl = '';
+  state.sync.update = null;
+  if (!info) {
+    state.sync.status = 'Укажите корректный Sync URL (http/https)';
+    renderSyncPanel();
+    if (!opts.silent) toast('Укажите корректный Sync URL', 3200);
+    return;
+  }
+  if (location.protocol === 'https:' && /^http:\/\//i.test(info.input)) {
+    const failure = syncFetchFailure(info.input, new TypeError('Mixed Content'));
+    state.sync.error = failure.text;
+    state.sync.fallback = failure.text;
+    state.sync.fallbackUrl = info.downloadUrl;
+    state.sync.status = 'Проверка недоступна из HTTPS — скачайте файл по ссылке';
+    renderSyncPanel();
+    if (!opts.silent) toast('Mixed Content: откройте ссылку для скачивания файла', 4200);
+    return;
+  }
+  state.sync.busy = true;
+  setSyncStatus('Проверяю обновление…');
+  renderSyncPanel();
+  try {
+    const manifest = info.kind === 'file'
+      ? await syncFetchDirectInfo(info)
+      : await syncFetchManifest(info);
+    if (
+      info.kind === 'file'
+      && !manifest.built_at
+      && !manifest.sha256
+      && !state.sync.seen.size
+      && !state.sync.seen.etag
+    ) {
+      state.sync.seen = {
+        built_at: String(state.meta?.built_at || ''),
+        sha256: '',
+        size: Number(manifest.size || 0),
+        etag: String(manifest.etag || ''),
+      };
+      persistSyncSeen();
+    }
+    const newer = syncManifestIsNewer(manifest, info);
+    if (newer) {
+      state.sync.update = { manifest, downloadUrl: info.downloadUrl, manifestUrl: info.manifestUrl, kind: info.kind };
+      state.sync.status = `Доступна свежая база: ${manifestSummary(manifest)}`;
+    } else {
+      state.sync.seen = {
+        built_at: String(manifest.built_at || state.meta?.built_at || ''),
+        sha256: String(manifest.sha256 || ''),
+        size: Number(manifest.size || state.sync.seen.size || 0),
+        etag: String(manifest.etag || state.sync.seen.etag || ''),
+      };
+      persistSyncSeen();
+      state.sync.status = `База актуальна: ${manifestSummary(manifest)}`;
+      if (!opts.silent) toast('Обновлений нет');
+    }
+  } catch (e) {
+    const failure = syncFetchFailure(raw, e);
+    state.sync.error = failure.text;
+    if (failure.network) {
+      state.sync.fallback = failure.text;
+      state.sync.fallbackUrl = info.downloadUrl;
+      state.sync.status = failure.mixed
+        ? 'Проверка недоступна из HTTPS — скачайте файл по ссылке'
+        : 'Проверка недоступна — скачайте файл по ссылке';
+    } else {
+      state.sync.status = failure.text;
+    }
+    if (!opts.silent) {
+      toast(failure.mixed ? 'Mixed Content: откройте ссылку для скачивания файла' : 'Не удалось проверить обновление', 4200);
+    }
+  } finally {
+    state.sync.busy = false;
+    renderSyncPanel();
+  }
+}
+
+async function applyBaseUpdate() {
+  const upd = state.sync.update;
+  if (!upd) { toast('Сначала проверьте обновление'); return; }
+  const pwdEl = $('#syncPassword');
+  const password = pwdEl ? pwdEl.value : '';
+  if (!password) {
+    setUpdateError('Введите пароль бандла');
+    if (pwdEl) pwdEl.focus();
+    return;
+  }
+  const btn = $('#applyUpdate');
+  if (btn) btn.disabled = true;
+  setUpdateError('');
+  state.sync.error = '';
+  state.sync.fallback = '';
+  state.compareFrom = null;
+  setSyncStatus('Скачиваю свежий бандл…');
+  try {
+    const res = await fetch(upd.downloadUrl, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const buffer = await res.arrayBuffer();
+    setSyncStatus('Расшифровка и замена базы…');
+    state.updatingBase = true;
+    await call('unlock', { buffer, password }, [buffer]);
+    const m = upd.manifest || {};
+    state.sync.seen = {
+      built_at: m.built_at || '',
+      sha256: m.sha256 || '',
+      size: Number(m.size || buffer.byteLength || 0),
+      etag: m.etag || '',
+    };
+    persistSyncSeen();
+    state.sync.update = null;
+    if (pwdEl) pwdEl.value = '';
+    state.sync.status = `База обновлена: ${manifestSummary(m, buffer.byteLength)}`;
+    renderSyncPanel();
+  } catch (e) {
+    state.updatingBase = false;
+    const failure = syncFetchFailure(upd.downloadUrl, e);
+    if (failure.network) {
+      state.sync.fallback = failure.text;
+      state.sync.fallbackUrl = upd.downloadUrl;
+      state.sync.error = failure.text;
+      setUpdateError(failure.text);
+    } else {
+      setUpdateError(e?.message || String(e));
+    }
+    state.sync.status = 'Обновление не применено';
+    renderSyncPanel();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* ---------- Загрузка бандла ---------- */
 
 let selectedFile = null;
@@ -1508,6 +3173,15 @@ let selectedFile = null;
 function setFile(file) {
   selectedFile = file;
   $('#fileName').textContent = `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MB`;
+  const cmp = $('#fileCompare');
+  if (cmp) {
+    if (state.meta) {
+      cmp.hidden = false;
+      cmp.textContent = `Сейчас: ${baseSummary(state.meta)} → Новый файл: ${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MB (данные появятся после пароля)`;
+    } else {
+      cmp.hidden = true;
+    }
+  }
   setSetupStatus('Файл выбран, введите пароль', false);
 }
 
@@ -1523,8 +3197,11 @@ async function unlockBundle() {
     setSetupStatus('Расшифровка…', true);
     await call('unlock', { buffer, password }, [buffer]);
     selectedFile = null;
+    state.compareFrom = null;
     $('#password').value = '';
     $('#fileName').textContent = '';
+    const cmp = $('#fileCompare');
+    if (cmp) { cmp.hidden = true; cmp.textContent = ''; }
     setSetupStatus('', false);
   } catch (e) {
     setSetupStatus(e.message, false);
@@ -1695,7 +3372,81 @@ function wireUi() {
     openReader(Number(row.dataset.doc), null);
   });
 
-  $('#agentToSearch').addEventListener('click', () => showView('search'));
+  // Агент
+  $('#agentMode').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-agent-mode]');
+    if (btn && !state.agent.running) agentSetMode(btn.dataset.agentMode);
+  });
+  $('#agentNewChat').addEventListener('click', agentNewChat);
+  $('#agentSettingsBtn').addEventListener('click', agentOpenSettings);
+  $('#agentSend').addEventListener('click', () => agentSend());
+  $('#agentStop').addEventListener('click', agentStop);
+  const agentInput = $('#agentInput');
+  agentInput.addEventListener('input', agentPrepareInput);
+  agentInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      agentSend();
+    }
+  });
+  $('#agentFeed').addEventListener('click', (e) => {
+    const stepBtn = e.target.closest('[data-step-toggle]');
+    if (stepBtn) {
+      const stepEl = stepBtn.closest('.agent-step');
+      const turn = agentTurnById(stepEl?.closest('[data-turn]')?.dataset.turn);
+      const step = turn && stepEl ? turn.stepMap.get(stepEl.dataset.step) : null;
+      if (step) {
+        step.open = !step.open;
+        agentUpdateStep(turn, step);
+      }
+      return;
+    }
+    const toolBtn = e.target.closest('[data-tool-toggle]');
+    if (toolBtn) {
+      const stepEl = toolBtn.closest('.agent-step');
+      const turn = agentTurnById(stepEl?.closest('[data-turn]')?.dataset.turn);
+      const step = turn && stepEl ? turn.stepMap.get(stepEl.dataset.step) : null;
+      const tool = step ? step.toolMap.get(toolBtn.dataset.toolToggle) : null;
+      if (tool) {
+        tool.open = !tool.open;
+        agentUpdateTool(step, tool);
+      }
+      return;
+    }
+    const cite = e.target.closest('[data-agent-cite]');
+    if (cite) {
+      const turn = agentTurnById(cite.closest('[data-turn]')?.dataset.turn);
+      agentOpenSource(turn, cite.dataset.agentCite, cite.dataset.doc || '', cite.dataset.ci || '');
+      return;
+    }
+    const src = e.target.closest('[data-agent-source]');
+    if (src) {
+      const turn = agentTurnById(src.closest('[data-turn]')?.dataset.turn);
+      agentOpenSource(turn, src.dataset.agentSource, src.dataset.doc || '', src.dataset.ci || '');
+      return;
+    }
+    const action = e.target.closest('[data-agent-action]');
+    if (action) {
+      const turn = agentTurnById(action.dataset.turn);
+      agentHandleAction(action.dataset.agentAction, turn);
+    }
+  });
+
+  // Настройки агента
+  $('#agentProvider').addEventListener('change', (e) => {
+    const gemini = e.target.value !== 'openai';
+    const base = $('#agentBaseUrl');
+    if (base) base.placeholder = gemini ? DEFAULT_GEMINI_BASE : 'https://api.openai.com/v1';
+    const hint = $('#agentBaseHint');
+    if (hint) {
+      hint.textContent = gemini
+        ? 'Для Gemini можно оставить пустым — используется официальный адрес.'
+        : 'Полный базовый URL OpenAI-совместимого API, например https://api.openai.com/v1.';
+    }
+  });
+  $('#agentLimitPreset').addEventListener('change', agentRenderLimitsInfo);
+  $('#agentSaveSettings').addEventListener('click', agentSaveSettings);
+  $('#agentForgetKey').addEventListener('click', agentForgetKey);
 
   // Корзина
   $('#pickTop').addEventListener('click', () => {
@@ -1861,12 +3612,59 @@ function wireUi() {
 
   $('#reloadBtn').addEventListener('click', () => {
     selectedFile = null;
+    state.compareFrom = state.meta ? baseSummary(state.meta) : null;
     $('#fileName').textContent = '';
+    const cmp = $('#fileCompare');
+    if (cmp) { cmp.hidden = true; cmp.textContent = ''; }
     $('#fileInput').value = '';
     showView('setup');
     setSetupStatus('Выберите новый rag_bundle.enc', false);
   });
-  $('#setupBack').addEventListener('click', () => showView(state.prevView || 'search'));
+  $('#setupBack').addEventListener('click', () => {
+    state.compareFrom = null;
+    showView(state.prevView || 'search');
+  });
+
+  // Синхронизация и обновления
+  const syncUrlInput = $('#syncUrl');
+  if (syncUrlInput) {
+    syncUrlInput.addEventListener('change', () => {
+      syncPersistUrlFromInput();
+      state.sync.update = null;
+      state.sync.fallback = '';
+      state.sync.error = '';
+      state.sync.status = state.sync.url ? 'Адрес сохранён' : 'Sync URL не задан';
+      renderSyncPanel();
+    });
+    syncUrlInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); syncPersistUrlFromInput(); void syncCheckUpdate(); }
+    });
+  }
+  const syncOnOpen = $('#syncOnOpen');
+  if (syncOnOpen) {
+    syncOnOpen.addEventListener('change', () => {
+      state.sync.checkOnOpen = !!syncOnOpen.checked;
+      try { localStorage.setItem(LS.syncOnOpen, state.sync.checkOnOpen ? '1' : '0'); } catch (e) { /* ignore */ }
+    });
+  }
+  const syncSave = $('#syncSave');
+  if (syncSave) syncSave.addEventListener('click', syncSaveConfig);
+  const checkUpdate = $('#checkUpdate');
+  if (checkUpdate) checkUpdate.addEventListener('click', () => { void syncCheckUpdate(); });
+  const applyUpdate = $('#applyUpdate');
+  if (applyUpdate) applyUpdate.addEventListener('click', () => { void applyBaseUpdate(); });
+  const syncPassword = $('#syncPassword');
+  if (syncPassword) {
+    syncPassword.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); void applyBaseUpdate(); }
+    });
+  }
+  const syncFallbackLink = $('#syncFallbackLink');
+  if (syncFallbackLink) {
+    syncFallbackLink.addEventListener('click', () => {
+      if (!state.sync.fallbackUrl) syncFallbackLink.href = '#';
+    });
+  }
 
   $('#clearBtn').addEventListener('click', () => {
     if (!confirm('Удалить базу и настройки на этом устройстве?')) return;
@@ -1916,6 +3714,41 @@ window.__airag = {
     toggle: (d, i) => toggleFav(d, i),
     list: () => state.favorites.slice(),
     keyFor: favKeyFor,
+  },
+  sync: {
+    resolve: syncResolve,
+    failure: syncFetchFailure,
+    isNewer: syncManifestIsNewer,
+    summary: baseSummary,
+    manifestSummary,
+    check: syncCheckUpdate,
+    apply: applyBaseUpdate,
+    render: renderSyncPanel,
+  },
+  agent: {
+    state: state.agent,
+    settings: settings.agent,
+    run: (text) => agentSend(text),
+    stop: agentStop,
+    reset: agentNewChat,
+    retry: agentRetry,
+    setMode: agentSetMode,
+    openSettings: agentOpenSettings,
+    saveSettings: agentSaveSettings,
+    configure: (patch = {}) => {
+      if (patch && typeof patch === 'object') Object.assign(settings.agent, patch);
+      persistAgentSettings();
+      agentRenderSettings();
+      agentRenderBadges();
+    },
+    contract: () => getAgentContract(),
+    loadContract: agentEnsureContract,
+    turnResult: (turnId) => {
+      const turn = agentTurnById(turnId);
+      return turn ? agentTurnResult(turn) : null;
+    },
+    trace: (turnId) => buildTrace(agentTurnResult(agentTurnById(turnId) || {})),
+    markdown: (turnId) => exportAgentMarkdown(agentTurnResult(agentTurnById(turnId) || {})),
   },
 };
 
